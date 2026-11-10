@@ -636,7 +636,9 @@ function lookupVariable(id: string, ctx: SerializeContext) {
         const info: VariableInfo = { id, name: variable.name, display: variable.name, collection, type: variable.resolvedType };
         if (variable.key) info.key = variable.key;
         if (variable.remote === true) info.remote = true;
-        info.display = uniqueDisplay(ctx.variableDisplayNames, id, variable.name, collection);
+        // A bare number as a name (e.g. Spacing "8" = 32px) reads like a value in `vars`; qualify it.
+        const baseName = collection && /^-?[\d.]+$/.test(variable.name) ? `${collection}/${variable.name}` : variable.name;
+        info.display = uniqueDisplay(ctx.variableDisplayNames, id, baseName, collection);
         return info;
       } catch {
         return null;
@@ -755,6 +757,7 @@ async function buildRefs(usage: Usage, ctx: SerializeContext) {
       const info = await ctx.variables.get(id);
       if (!info) continue;
       const entry: Record<string, unknown> = {};
+      if (info.display !== info.name) entry.name = info.name;
       if (info.collection) entry.collection = info.collection;
       if (info.type) entry.type = info.type;
       if (info.remote) entry.remote = true;

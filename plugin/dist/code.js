@@ -538,7 +538,8 @@
           const info = { id, name: variable.name, display: variable.name, collection, type: variable.resolvedType };
           if (variable.key) info.key = variable.key;
           if (variable.remote === true) info.remote = true;
-          info.display = uniqueDisplay(ctx.variableDisplayNames, id, variable.name, collection);
+          const baseName = collection && /^-?[\d.]+$/.test(variable.name) ? `${collection}/${variable.name}` : variable.name;
+          info.display = uniqueDisplay(ctx.variableDisplayNames, id, baseName, collection);
           return info;
         } catch (e) {
           return null;
@@ -641,6 +642,7 @@
         const info = await ctx.variables.get(id);
         if (!info) continue;
         const entry = {};
+        if (info.display !== info.name) entry.name = info.name;
         if (info.collection) entry.collection = info.collection;
         if (info.type) entry.type = info.type;
         if (info.remote) entry.remote = true;

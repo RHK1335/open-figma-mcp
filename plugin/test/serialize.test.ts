@@ -126,11 +126,13 @@ const VARIABLES: Record<string, Fake> = {
   "VariableID:border-primary": { name: "Border/border-primary", key: "k-bp", remote: true, resolvedType: "COLOR", variableCollectionId: "VariableCollectionId:colors" },
   "VariableID:border-focus": { name: "Border/border-focus", key: "k-bf", remote: true, resolvedType: "COLOR", variableCollectionId: "VariableCollectionId:colors" },
   "VariableID:radius-none": { name: "Radius/none", key: "k-r0", remote: true, resolvedType: "FLOAT", variableCollectionId: "VariableCollectionId:sizes" },
-  "VariableID:space-12": { name: "Spacing/12", key: "k-s12", remote: false, resolvedType: "FLOAT", variableCollectionId: "VariableCollectionId:sizes" }
+  "VariableID:space-12": { name: "Spacing/12", key: "k-s12", remote: false, resolvedType: "FLOAT", variableCollectionId: "VariableCollectionId:sizes" },
+  "VariableID:space-step-8": { name: "8", key: "k-step8", remote: true, resolvedType: "FLOAT", variableCollectionId: "VariableCollectionId:spacing" }
 };
 const COLLECTIONS: Record<string, Fake> = {
   "VariableCollectionId:colors": { name: "Colors" },
-  "VariableCollectionId:sizes": { name: "Sizes" }
+  "VariableCollectionId:sizes": { name: "Sizes" },
+  "VariableCollectionId:spacing": { name: "Spacing" }
 };
 const STYLES: Record<string, Fake> = {
   "S:label-sm": { name: "Label/label-sm", type: "TEXT", key: "k-label-sm", remote: true },
@@ -466,6 +468,13 @@ describe("variables and styles", () => {
     for (const count of Object.values(calls.collection)) assert.equal(count, 1);
     for (const count of Object.values(calls.style)) assert.equal(count, 1);
     assert.equal(calls.variable["VariableID:layer1"], 1);
+  });
+
+  it("qualifies bare-number variable names with their collection", async () => {
+    const frame = node("FRAME", "1:1", "F", frameProps({ layoutMode: "HORIZONTAL", paddingTop: 32, boundVariables: { paddingTop: alias("VariableID:space-step-8") } }));
+    const out: any = await serializeTree(frame, 0, createContext("compact"));
+    assert.equal(out.vars.paddingTop, "Spacing/8");
+    assert.deepEqual(out.refs.variables["Spacing/8"], { name: "8", collection: "Spacing", type: "FLOAT", remote: true });
   });
 
   it("keeps the raw id when a variable cannot be resolved", async () => {

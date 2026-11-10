@@ -1,6 +1,6 @@
 # Rapor: open-figma-mcp okuma araçlarının eksiksiz Figma verisi döndürmesi
 
-Branch: `full-read-fields` (`v0.1.2` tag'inden açıldı), commit `137d02c`. Upstream'e push, PR ya da npm publish yapılmadı.
+Branch: `full-read-fields` (`v0.1.2` tag'inden açıldı). **Kabul tablosunun 19 satırı canlıda çalıştı.** Upstream'e push, PR ya da npm publish yapılmadı.
 
 ## Kurulum kontrolü
 
@@ -14,13 +14,13 @@ Branch: `full-read-fields` (`v0.1.2` tag'inden açıldı), commit `137d02c`. Ups
 | `plugin/src/serialize.ts` (yeni) | Bütün okuma tarafı serileştirme: node, stil, paint, efekt, metin, bileşen, değişken/stil adı çözümleme, istek boyu önbellek, `refs` tablosu, bileşen özeti. Import sırasında `figma`'ya dokunmuyor; testler sahte `figma` ile yüklüyor. |
 | `plugin/src/code.ts` | Eski `serializeNode` / `serializeStyles` / `serializePaints` / `serializeComponent` kaldırıldı, `serialize.ts`'ten import ediliyor. Okuma komutları her istek için tek bir önbellek bağlamı (`createContext`) kullanıyor. Değişen fonksiyonlar: `getLocalComponents`, `getSearchRoot` (+`scope`), `getDesignContext` (`nodeIds`), `scanTextNodes` (`textStyle`, `fills`), `getVariableDefs` (`nodeId`), `getFonts` ve `getAnnotations` (`scope`). Yazma komutlarına dokunulmadı. |
 | `server/src/index.ts` | Sadece okuma araçlarının şeması ve açıklamaları: `scope` (`search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_fonts`, `get_annotations`), `get_variable_defs`'e `nodeId`. Uzun sürebilecek araçlarda timeout 60 sn. Yazma araçları ve deny listesi aynı. |
-| `plugin/test/serialize.test.ts` (yeni) | 27 birim testi (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
+| `plugin/test/serialize.test.ts` (yeni) | 28 birim testi (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
 | `package.json` | `npm test` script'i: `node --import tsx --test`. Yeni paket eklenmedi. |
 | `plugin/dist/code.js` | Yeniden build (manifest bu dosyayı yüklüyor). |
 
 ## Test ve build sonuçları
 
-- `npm test`: **27/27 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
+- `npm test`: **28/28 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
 - `npm run build`: hatasız (`plugin/dist/code.js` 106.7 kb, es2017).
 - `npm run typecheck`: hatasız. Not: bu script sadece sunucuyu kontrol ediyor. Eklenti kodu (`plugin/src`) projede hiç tip kontrolünden geçmiyor (`@figma/plugin-typings` yok). Bu durum zaten böyleydi, değiştirmedim.
 - Ek smoke test: derlenmiş `plugin/dist/code.js` bir VM'de sahte `figma` ile çalıştırıldı ve gerçek bridge komutları gönderildi. 10/10 geçti: `get_local_components` set + varyant gruplaması, `search_design_system("Selection Item")`, `search_nodes` varsayılan kapsam ve `scope: document`, `scan_text_nodes` textStyle/fills, `get_node` refs, varyantta atan getter, `get_design_context nodeIds`, `get_variable_defs nodeId`.
@@ -92,36 +92,51 @@ Yapı, serializer birim testi fixture'ı üzerinde çalıştırılarak üretildi
 - **`figma.getLocalComponentsAsync` / `figma.getLocalComponents`:** Plugin API'sinde böyle fonksiyonlar yok. Eski kod bu yüzden hep `[]` dönüyordu (canlıda da `[]` geldi). Yerine `findAllWithCriteria` kullanılıyor.
 - Gradient açısı doğrudan verilmiyor. `handles` normalize koordinatta; dikdörtgen olmayan node'da CSS açısına çevirirken en-boy oranı hesaba katılmalı.
 
-## Kabul tablosu
+## Kabul tablosu (canlı, 10.11.2026)
 
-**Hiçbir satır canlı denenmedi.** Canlı deneme, eklentinin klondan yeniden import edilmesini ve MCP kaydının klona çevrilmesini bekliyor (aşağıda). "Birim testi" sütunu aynı durumu sahte node ile test eden testi gösteriyor; canlı sonucun yerine geçmez.
+Eklenti klondan yeniden import edildi; MCP kaydı klondaki `server/dist/index.js`'e çevrildi (`claude mcp get`: Connected). Bu oturumun MCP sunucusu yeniden bağlanmadan sonra da eski araç şemasını gösterdi (peer modunda, 0.1.2 açıklamaları). Veriyi eklenti ürettiği için node satırları yine de yeni kodu ölçüyor. Yeni sunucu parametreleri (`scope`, `get_variable_defs nodeId`, `get_design_context nodeIds`) klondaki `BridgeClient` ile köprüye doğrudan gönderilerek denendi; yalnızca okuma komutları kullanıldı.
 
-| Node | Ne | Canlı sonuç | Birim testi / not |
+| Node | Ne | Sonuç | Canlı çıktı |
 |---|---|---|---|
-| `2199:1891` | Cart Total satırı | denenemedi | var: weights `[0,0,1,0]`, INSIDE, stroke değişken adı, FILL/HUG, STRETCH, padding, gap |
-| `2199:1893` | shopping_basket ikonu | denenemedi | var: `component.remote`, `key`, `set.name` |
-| `2199:1894` | Cart Total metni | denenemedi | var: `textStyle`, HEIGHT, FILL/HUG, grow 1, fontWeight 500 |
-| `2206:857` | Cart Summary | denenemedi | var: FIXED/HUG, padding, VERTICAL |
-| `2228:3429` | Navigation Action 48×48 | denenemedi | kenarlık / radius / HUG yolları test edildi |
-| `2228:3433` | Navigation Action set | denenemedi | set tanımları + dash `[10,5]` test edildi (Selection Item fixture'ında) |
-| `2163:1003` | Selection Item set | denenemedi | var: beş tanımın hepsi |
-| `2163:1004` | Default varyant | denenemedi | var: variantProperties, 2px OUTSIDE, FIXED/HUG, fill/stroke değişken adları |
-| `2229:3585` | Pressed varyant | denenemedi | var: iki dolgu + iki değişken adı, stroke `Border/border-focus` |
-| `2229:3586` | arrow_forward | denenemedi | var: `componentPropertyReferences.visible` |
-| `2229:3539` | Action Button | denenemedi | var: değişkene bağlı radius 0 (`cornerRadius: 0` + `vars.cornerRadius`) |
-| `2236:1548` | Action Button ikonu | denenemedi | `componentPropertyReferences` yolu test edildi |
-| `2229:3537` | Action Button metni | denenemedi | `characters` referansı ve stil adı yolu test edildi |
-| `2213:1583` | Header | denenemedi | BOOLEAN tanımlar yolu test edildi |
-| `2213:1688` | Logo instance | denenemedi | yerel ana bileşende `remote` yazılmıyor |
-| `2188:1112` | Bounding box | denenemedi | var: `isMask: true` |
-| `2206:885` | Loading | denenemedi | TEXT tanımı yolu test edildi |
-| — | search_design_system / get_local_components | denenemedi | smoke test: `2163:1003` bulunuyor |
-| `2188:1113`, `2213:1687` | SVG export | denenemedi | `getScreenshot`'a dokunulmadı; regresyon beklenmiyor ama canlı bakılmalı |
+| `2199:1891` | Cart Total satırı | **çalıştı** | `stroke.weights [0,0,1,0]`, `INSIDE`, `#4b5563`, `vars.strokes ["Border/border-secondary"]`; `FILL`/`HUG`, `align: STRETCH`; padding `12/0/12/0`, gap 8 (bunlar da `Spacing` değişkenlerine bağlı) |
+| `2199:1893` | shopping_basket | **çalıştı** | INSTANCE 16×16; `component` `2163:2037` "Style=Outlined", `remote: true`, `key` var, set `2163:2035` "shopping_basket" (id'ler REST ile aynı çıktı) |
+| `2199:1894` | Cart Total metni | **çalıştı** | `textStyle: "Label/label-sm"`, `textAutoResize: HEIGHT`, `FILL`/`HUG`, `grow: 1`, `fontWeight: 500` |
+| `2206:857` | Cart Summary | **çalıştı** | `FIXED`/`HUG`, padding `0/8/0/8`, `VERTICAL` |
+| `2228:3429` | Navigation Action 48×48 | **çalıştı** | `stroke {weight 1, INSIDE}`, `#4b5563`, radius 8, `HUG`/`HUG`, padding 8 |
+| `2228:3433` | Navigation Action set | **çalıştı** | `Type` VARIANT [Back, Close, Trash]; set çerçevesi `dash [10,5]` |
+| `2163:1003` | Selection Item set | **çalıştı** | beş tanım da beklenen tip/varsayılanla (State varsayılanı Pressed) |
+| `2163:1004` | Default varyant | **çalıştı** | `variantProperties`; 2px `OUTSIDE`; `FIXED`/`HUG`; `Layer/layer1`, `Border/border-primary`; tanım okuma hatası isteği düşürmedi |
+| `2229:3585` | Pressed varyant | **çalıştı** | `#111827` + `#1846ff29`; `Layer/layer1` + `Interaction/interaction-selected`; stroke `Border/border-focus`, 2px `OUTSIDE` |
+| `2229:3586` | arrow_forward | **çalıştı** | `componentPropertyReferences.visible = "Show Icon#2229:44"` |
+| `2229:3539` | Action Button | **çalıştı** | `FIXED`/`FIXED`; `Text#2229:34` TEXT "Action", `Icon#2236:17` BOOLEAN true; `cornerRadius: 0` + radius değişkenleri (aşağıdaki bulguya bak) |
+| `2236:1548` | Action Button ikonu | **çalıştı** | `componentPropertyReferences.visible = "Icon#2236:17"` |
+| `2229:3537` | Action Button metni | **çalıştı** | `componentPropertyReferences.characters = "Text#2229:34"`, `WIDTH_AND_HEIGHT`, stil adı `Label/label-lg` görünüyor |
+| `2213:1583` | Header | **çalıştı** | `FIXED`/`HUG`; `Search#2213:2`, `Help#2213:3`, `Logout#2213:4`, `Logo#2213:5` BOOLEAN true |
+| `2213:1688` | Logo instance | **çalıştı** | ana bileşen `2213:1687` (yerel, `remote` yok); `visible = "Logo#2213:5"`; `HUG`/`HUG` |
+| `2188:1112` | Bounding box | **çalıştı** | `isMask: true` |
+| `2206:885` | Loading | **çalıştı** | `HUG`/`HUG`; `Label#2213:0` TEXT "Başlıyor" |
+| — | search_design_system / get_local_components | **çalıştı** | `search_design_system("Selection Item")` → `2163:1003` (sayfa "Components 🧩", 8 varyant gruplu). `get_local_components` aynı listeyi kullanıyor |
+| `2188:1113`, `2213:1687` | SVG export | **çalıştı** | path'li SVG; sırasıyla 1 ve 11 path |
 
-## Canlı deneme için gerekenler (geliştirici)
+Ek canlı kontroller (yeni sunucu parametreleri, köprü üzerinden):
 
-1. Figma Desktop → Plugins → Development → Import plugin from manifest → `%USERPROFILE%\claude projects\open-figma-mcp-hemil\plugin\manifest.json`, sonra eklentiyi çalıştır. Manifest id'si (`open-figma-mcp-local`) kurulu eklentiyle aynı; eski import'u kaldırmak ya da yerine koymak gerekebilir.
-2. `~/.claude.json`'daki `open-figma-mcp` kaydını `cmd /c npx -y open-figma-mcp@latest` yerine `node "%USERPROFILE%\claude projects\open-figma-mcp-hemil\server\dist\index.js"`'e çevir (onay verirsen ben yaparım). Ardından Claude Code'da `/mcp` ile yeniden bağlan.
-3. Sonra kabul tablosu canlı denenir; bu rapordaki "Canlı sonuç" sütunu doldurulur.
+- `search_nodes "Cart Total"`: varsayılan kapsamda 0 sonuç (Cover sayfası, eski davranış). `scope: "document"` ile 7 sonuç (`2199:1894` ve instance kopyaları).
+- `scan_text_nodes nodeId 2199:1891`: her metinde `textStyle: "Label/label-sm"` ve `fills: ["#d1d5db"]`.
+- `get_design_context nodeIds [2199:1893, 2213:1688]`: iki ağaçlı dizi döndü.
+- `get_variable_defs nodeId 2199:1891`: 3 koleksiyon (Spacing, Color / Semantic, Typography) ve 8 kütüphane değişkeni, hepsi `remote`. İkonun içindeki `Icon/icon-secondary` da var.
 
-`figma_save_screenshots` için `FIGMA_MCP_EXPORT_DIR` kararı sende, kod değişikliği yapılmadı.
+## Canlı denemeden sonra yapılan düzeltme
+
+Kütüphanedeki `Spacing` koleksiyonunda değişken adları sadece sayı (`2`, `3`, `6`, `8` ...). `vars.paddingTop: "8"` padding 32 iken değer gibi okunuyordu. Artık sadece rakamdan oluşan adlar koleksiyon adıyla yazılıyor: `vars.paddingTop: "Spacing/8"`. `refs`'te gerçek ad `name: "8"` olarak duruyor. Diğer adlar değişmedi (`Layer/layer1`, `rounded-lg` ...). Birim testi eklendi (28/28). **Bu düzeltme canlıda henüz görülmedi:** Figma'da eklentiyi kapatıp yeniden çalıştırmak gerekiyor (yeniden import gerekmez).
+
+## Tasarım dosyasında görülenler (kod dışı)
+
+- **Action Button (`2229:3539`):** üç köşe `Radius/rounded-none`'a bağlı, `topRightRadius` ise `Spacing` koleksiyonundaki `0` değişkenine bağlı. Değer aynı (0) ama token yanlış koleksiyondan.
+- **İki "Selection Item" seti:** `2163:1003` ve `2340:478`, aynı sayfada (Components 🧩), aynı konum ve boyutta (1605, 411, 460×1101), aynı tanımlarla üst üste duruyor. İkincisi kopya gibi görünüyor; bu oturum Figma'ya hiç yazmadı.
+- `Label/label-sm` stilinin `remote` bayrağı plugin API'sinde `true` gelmedi (id `S:<key>,` biçiminde, kütüphane stili gibi görünüyor). Değer uydurulmadı; API ne veriyorsa o yazılıyor.
+
+## Kalan notlar
+
+- Bu oturumun araç şeması eski kaldı. Yeni oturumda (ya da MCP sunucusu tamamen yeniden başlatılınca) `scope` / `nodeId` parametreleri normal araç çağrısıyla kullanılabilir.
+- `figma_save_screenshots` için `FIGMA_MCP_EXPORT_DIR` kararı sende, kod değişikliği yapılmadı.
+- Geri dönmek için: `claude mcp remove open-figma-mcp -s user`, sonra eski `cmd /c npx -y open-figma-mcp@latest` komutuyla yeniden ekle. Eski config yedeği oturumun scratchpad klasöründe (`claude.json.bak`).
