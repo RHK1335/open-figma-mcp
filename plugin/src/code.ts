@@ -1,3 +1,17 @@
+import {
+  collectBoundVariableIds,
+  createContext,
+  describeVariable,
+  DetailLevel,
+  getBounds,
+  isMixed,
+  round,
+  serializeNode,
+  serializePaints,
+  serializeTree,
+  summarizeComponent
+} from "./serialize";
+
 figma.showUI(__html__, { width: 280, height: 156 });
 
 type BridgeRequest = {
@@ -6,7 +20,6 @@ type BridgeRequest = {
   params?: Record<string, unknown>;
 };
 
-type DetailLevel = "minimal" | "compact" | "full";
 type AnyNode = BaseNode & Record<string, any>;
 
 figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: number; height?: number }) => {
@@ -44,10 +57,12 @@ async function handleCommand(message: BridgeRequest) {
       return getMetadata();
     case "get_pages":
       return getPages();
-    case "get_selection":
-      return Promise.all(figma.currentPage.selection.map((node) => serializeNode(node, 1, "compact")));
+    case "get_selection": {
+      const ctx = createContext("compact");
+      return Promise.all(figma.currentPage.selection.map((node) => serializeTree(node, 1, ctx)));
+    }
     case "get_node":
-      return serializeNode(await requireNode(String(params.nodeId)), Number(params.depth ?? 2), "full");
+      return serializeTree(await requireNode(String(params.nodeId)), Number(params.depth ?? 2), createContext("full"));
     case "get_nodes_info":
       return getNodesInfo(params);
     case "get_design_context":
@@ -67,7 +82,7 @@ async function handleCommand(message: BridgeRequest) {
     case "get_styles":
       return getStyles();
     case "get_variable_defs":
-      return getVariableDefs();
+      return getVariableDefs(params);
     case "get_local_components":
       return getLocalComponents();
     case "get_annotations":
@@ -227,9 +242,10 @@ async function getDocument(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
   const detail = parseDetail(params.detail);
   if (depth > 0) await loadAllPagesForTraversal();
+  const ctx = createContext(detail);
   return {
     fileName: figma.root.name,
-    pages: await Promise.all(figma.root.children.map((page) => serializeNode(page, depth, detail)))
+    pages: await Promise.all(figma.root.children.map((page) => serializeTree(page, depth, ctx)))
   };
 }
 
@@ -254,17 +270,23 @@ function getPages() {
 
 async function getNodesInfo(params: Record<string, unknown>) {
   const nodes = await requireSceneNodes(getNodeIds(params));
-  return Promise.all(nodes.map((node) => serializeNode(node, Number(params.depth ?? 1), parseDetail(params.detail))));
+  const ctx = createContext(parseDetail(params.detail));
+  return Promise.all(nodes.map((node) => serializeTree(node, Number(params.depth ?? 1), ctx)));
 }
 
 async function getDesignContext(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
-  const detail = parseDetail(params.detail);
+  const ctx = createContext(parseDetail(params.detail));
+  // nodeIds without nodeId: one tree per id (an array), like figma_get_nodes_info.
+  if (!(typeof params.nodeId === "string" && params.nodeId) && Array.isArray(params.nodeIds) && params.nodeIds.length > 0) {
+    const nodes = await Promise.all(getNodeIds(params).map(requireNode));
+    return Promise.all(nodes.map((node) => serializeTree(node, depth, ctx)));
+  }
   const root = typeof params.nodeId === "string" && params.nodeId
     ? await requireNode(params.nodeId)
     : figma.currentPage.selection[0] || figma.currentPage;
 
-  return serializeNode(root, depth, detail);
+  return serializeTree(root, depth, ctx);
 }
 
 async function searchNodes(params: Record<string, unknown>) {
@@ -273,13 +295,14 @@ async function searchNodes(params: Record<string, unknown>) {
   const types = Array.isArray(params.types) ? new Set(params.types.map(String)) : null;
   const root = await getSearchRoot(params);
   const results: unknown[] = [];
+  const ctx = createContext("compact");
 
   await walk(root, async (node) => {
     if (results.length >= limit) return;
-    if (!("name" in node) || !("type" in node)) return;
+    if (!("name" in node) || !("type" in node) || node.type === "DOCUMENT") return;
     if (query && !node.name.toLowerCase().includes(query)) return;
     if (types && !types.has(node.type)) return;
-    results.push(await serializeNode(node, 0, "compact"));
+    results.push(await serializeTree(node, 0, ctx, false));
   });
 
   return { query, count: results.length, results };
@@ -289,17 +312,37 @@ async function scanTextNodes(params: Record<string, unknown>) {
   const root = await getSearchRoot(params);
   const limit = clamp(Number(params.limit ?? 500), 1, 2000);
   const results: unknown[] = [];
+  const styleNames = new Map<string, Promise<string | undefined>>();
+  const styleName = (id: string) => {
+    if (!styleNames.has(id)) {
+      styleNames.set(id, (async () => {
+        try {
+          return (await figma.getStyleByIdAsync(id))?.name;
+        } catch {
+          return undefined;
+        }
+      })());
+    }
+    return styleNames.get(id) as Promise<string | undefined>;
+  };
   await walk(root, async (node) => {
     if (results.length >= limit || node.type !== "TEXT") return;
     const text = node as TextNode;
-    results.push({
+    const entry: Record<string, unknown> = {
       id: text.id,
       name: text.name,
       characters: text.characters,
       bounds: getBounds(text),
       fontName: isMixed(text.fontName) ? "mixed" : text.fontName,
       fontSize: isMixed(text.fontSize) ? "mixed" : text.fontSize
-    });
+    };
+    const textStyleId = text.textStyleId as unknown;
+    if (isMixed(textStyleId)) entry.textStyle = "mixed";
+    else if (typeof textStyleId === "string" && textStyleId) entry.textStyle = (await styleName(textStyleId)) || textStyleId;
+    const fills = text.fills as unknown;
+    if (isMixed(fills)) entry.fills = "mixed";
+    else if (Array.isArray(fills) && fills.length > 0) entry.fills = serializePaints(fills);
+    results.push(entry);
   });
   return { count: results.length, results };
 }
@@ -310,9 +353,10 @@ async function scanNodesByTypes(params: Record<string, unknown>) {
   const root = await getSearchRoot(params);
   const limit = clamp(Number(params.limit ?? 500), 1, 2000);
   const results: unknown[] = [];
+  const ctx = createContext("compact");
   await walk(root, async (node) => {
     if (results.length >= limit || !types.has(node.type)) return;
-    results.push(await serializeNode(node, 0, "compact"));
+    results.push(await serializeTree(node, 0, ctx, false));
   });
   return { types: Array.from(types), count: results.length, results };
 }
@@ -336,7 +380,7 @@ function getViewport() {
 }
 
 async function getFonts(params: Record<string, unknown>) {
-  const root = params.nodeId ? await requireNode(String(params.nodeId)) : figma.currentPage;
+  const root = await getSearchRoot(params);
   const used = new Map<string, FontName>();
   await walk(root, async (node) => {
     if (node.type !== "TEXT") return;
@@ -366,9 +410,10 @@ async function getStyles() {
   };
 }
 
-async function getVariableDefs() {
+async function getVariableDefs(params: Record<string, unknown> = {}) {
   const api = getVariablesApi();
   if (!api) return { collections: [], variables: [], warning: "Variables API is not available in this Figma runtime." };
+  if (typeof params.nodeId === "string" && params.nodeId) return getUsedVariableDefs(await requireNode(params.nodeId));
   const collections = await callMaybeAsync(api, "getLocalVariableCollections");
   const variables = await callMaybeAsync(api, "getLocalVariables");
   return {
@@ -377,17 +422,76 @@ async function getVariableDefs() {
   };
 }
 
+/**
+ * Every variable bound anywhere under `root`, including library (remote) variables, which
+ * getLocalVariables never returns. Same shape as the local listing plus collection name / remote.
+ */
+async function getUsedVariableDefs(root: BaseNode) {
+  const ids = new Set<string>();
+  await walk(root, async (node) => collectBoundVariableIds(node as AnyNode, ids));
+  const ctx = createContext("full");
+  const api = getVariablesApi();
+  const variables: unknown[] = [];
+  const collections = new Map<string, unknown>();
+  for (const id of ids) {
+    let variable: any = null;
+    try {
+      variable = await api.getVariableByIdAsync(id);
+    } catch {
+      variable = null;
+    }
+    if (!variable) {
+      variables.push({ id, unresolved: true });
+      continue;
+    }
+    const info = await describeVariable(id, ctx);
+    const entry: Record<string, unknown> = { ...serializeVariable(variable) };
+    if (info?.collection) entry.collection = info.collection;
+    if (variable.remote === true) entry.remote = true;
+    variables.push(entry);
+    const collectionId = variable.variableCollectionId;
+    if (collectionId && !collections.has(collectionId)) {
+      try {
+        const collection = await api.getVariableCollectionByIdAsync(collectionId);
+        if (collection) {
+          const serialized: Record<string, unknown> = serializeVariableCollection(collection);
+          if (collection.remote === true) serialized.remote = true;
+          collections.set(collectionId, serialized);
+        }
+      } catch {
+        // collection details are optional
+      }
+    }
+  }
+  return { nodeId: root.id, collections: Array.from(collections.values()), variables };
+}
+
+/**
+ * Components defined in this file (all pages). Variants are grouped under their
+ * COMPONENT_SET; components outside a set are listed on their own.
+ */
 async function getLocalComponents() {
-  const components = typeof (figma as any).getLocalComponentsAsync === "function"
-    ? await (figma as any).getLocalComponentsAsync()
-    : typeof (figma as any).getLocalComponents === "function"
-      ? (figma as any).getLocalComponents()
-      : [];
-  return { components: components.map((component: ComponentNode) => serializeComponent(component)) };
+  await loadAllPagesForTraversal();
+  const root = figma.root as AnyNode;
+  let nodes: AnyNode[];
+  if (typeof root.findAllWithCriteria === "function") {
+    nodes = root.findAllWithCriteria({ types: ["COMPONENT_SET", "COMPONENT"] });
+  } else {
+    nodes = [];
+    await walk(figma.root, async (node) => {
+      if (node.type === "COMPONENT_SET" || node.type === "COMPONENT") nodes.push(node as AnyNode);
+    });
+  }
+  const components: unknown[] = [];
+  for (const node of nodes) {
+    if (node.type === "COMPONENT" && node.parent?.type === "COMPONENT_SET") continue;
+    components.push(await summarizeComponent(node));
+  }
+  return { components };
 }
 
 async function getAnnotations(params: Record<string, unknown>) {
-  const root = params.nodeId ? await requireNode(String(params.nodeId)) : figma.currentPage;
+  const root = await getSearchRoot(params);
   const annotations: unknown[] = [];
   await walk(root, async (node) => {
     const anyNode = node as AnyNode;
@@ -1384,8 +1488,14 @@ function getNodeIds(params: Record<string, unknown>) {
   return [];
 }
 
-async function getSearchRoot(params: Record<string, unknown>) {
-  return typeof params.nodeId === "string" && params.nodeId ? await requireNode(params.nodeId) : figma.currentPage;
+/** nodeId → that node; scope "document" → every page (loaded first); otherwise the current page. */
+async function getSearchRoot(params: Record<string, unknown>): Promise<BaseNode> {
+  if (typeof params.nodeId === "string" && params.nodeId) return requireNode(params.nodeId);
+  if (params.scope === "document") {
+    await loadAllPagesForTraversal();
+    return figma.root;
+  }
+  return figma.currentPage;
 }
 
 async function getParentNode(parentId: unknown) {
@@ -1605,79 +1715,6 @@ async function loadFontWithFallback(fontName: FontName) {
   }
 }
 
-async function serializeNode(node: BaseNode, depth: number, detail: DetailLevel): Promise<unknown> {
-  const anyNode = node as AnyNode;
-  const out: Record<string, unknown> = { id: node.id, name: node.name, type: node.type };
-  const bounds = getBounds(node);
-  if (bounds) out.bounds = bounds;
-  if ("visible" in anyNode) out.visible = anyNode.visible;
-  if ("locked" in anyNode) out.locked = anyNode.locked;
-  if (detail !== "minimal") {
-    out.pluginData = typeof anyNode.getPluginData === "function" ? {
-      screenKey: anyNode.getPluginData("screenKey") || undefined,
-      route: anyNode.getPluginData("route") || undefined,
-      screenType: anyNode.getPluginData("screenType") || undefined
-    } : {};
-    out.styles = await serializeStyles(anyNode, detail);
-  }
-  if (node.type === "TEXT") {
-    const text = node as TextNode;
-    out.characters = text.characters;
-    if (detail === "full") {
-      out.text = {
-        fontName: isMixed(text.fontName) ? "mixed" : text.fontName,
-        fontSize: isMixed(text.fontSize) ? "mixed" : text.fontSize,
-        lineHeight: isMixed(text.lineHeight) ? "mixed" : text.lineHeight,
-        letterSpacing: isMixed(text.letterSpacing) ? "mixed" : text.letterSpacing,
-        textAlignHorizontal: isMixed(text.textAlignHorizontal) ? "mixed" : text.textAlignHorizontal
-      };
-    }
-  }
-  if (depth > 0 && "children" in anyNode) {
-    out.children = await Promise.all(anyNode.children.map((child: BaseNode) => serializeNode(child, depth - 1, detail)));
-  }
-  return out;
-}
-
-async function serializeStyles(node: AnyNode, detail: DetailLevel) {
-  const styles: Record<string, unknown> = {};
-  if ("fills" in node && !isMixed(node.fills)) styles.fills = serializePaints(node.fills);
-  if ("strokes" in node && !isMixed(node.strokes)) styles.strokes = serializePaints(node.strokes);
-  if ("opacity" in node && node.opacity !== 1) styles.opacity = node.opacity;
-  if ("cornerRadius" in node && node.cornerRadius !== 0 && !isMixed(node.cornerRadius)) styles.cornerRadius = node.cornerRadius;
-  if ("effects" in node && Array.isArray(node.effects) && node.effects.length > 0) styles.effects = node.effects;
-  if (detail === "full" && "layoutMode" in node) {
-    styles.autoLayout = {
-      layoutMode: node.layoutMode,
-      paddingTop: node.paddingTop,
-      paddingRight: node.paddingRight,
-      paddingBottom: node.paddingBottom,
-      paddingLeft: node.paddingLeft,
-      itemSpacing: node.itemSpacing,
-      primaryAxisAlignItems: node.primaryAxisAlignItems,
-      counterAxisAlignItems: node.counterAxisAlignItems
-    };
-  }
-  return styles;
-}
-
-function serializePaints(paints: readonly Paint[]) {
-  return paints.map((paint) => {
-    if (paint.type !== "SOLID") return { type: paint.type };
-    const solid = paint as SolidPaint;
-    const opacity = solid.opacity ?? 1;
-    return opacity === 1 ? toHex(solid.color) : `${toHex(solid.color)}${Math.round(opacity * 255).toString(16).padStart(2, "0")}`;
-  });
-}
-
-function getBounds(node: BaseNode) {
-  const anyNode = node as AnyNode;
-  if ("x" in anyNode && "y" in anyNode && "width" in anyNode && "height" in anyNode) {
-    return { x: round(anyNode.x), y: round(anyNode.y), width: round(anyNode.width), height: round(anyNode.height) };
-  }
-  return undefined;
-}
-
 function serializeStyle(style: any) {
   return {
     id: style.id,
@@ -1713,10 +1750,6 @@ function serializeVariable(variable: any) {
     variableCollectionId: variable.variableCollectionId,
     valuesByMode: variable.valuesByMode
   };
-}
-
-function serializeComponent(component: ComponentNode) {
-  return { id: component.id, key: component.key, name: component.name, description: component.description || undefined, bounds: getBounds(component) };
 }
 
 async function getLocalStyles(kind: "Paint" | "Text" | "Effect" | "Grid") {
@@ -1891,18 +1924,6 @@ function parseDetail(value: unknown): DetailLevel {
 function clamp(value: number, min: number, max: number) {
   if (Number.isNaN(value)) return min;
   return Math.max(min, Math.min(max, value));
-}
-
-function round(value: number) {
-  return Math.round(value * 100) / 100;
-}
-
-function isMixed(value: unknown) {
-  return typeof value === "symbol";
-}
-
-function toHex(color: RGB) {
-  return `#${[color.r, color.g, color.b].map((channel) => Math.round(channel * 255).toString(16).padStart(2, "0")).join("")}`;
 }
 
 function numberOrUndefined(value: unknown) {

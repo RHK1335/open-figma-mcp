@@ -46,6 +46,7 @@
     "dev": "tsx server/src/index.ts",
     "start": "node server/dist/index.js",
     "typecheck": "tsc -p server/tsconfig.json --noEmit",
+    "test": "node --import tsx --test \"plugin/test/**/*.test.ts\"",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

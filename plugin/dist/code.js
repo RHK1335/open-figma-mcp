@@ -31,6 +31,712 @@
     return target;
   };
 
+  // plugin/src/serialize.ts
+  function createContext(detail = "compact") {
+    return {
+      detail,
+      variables: /* @__PURE__ */ new Map(),
+      collections: /* @__PURE__ */ new Map(),
+      styles: /* @__PURE__ */ new Map(),
+      nodes: /* @__PURE__ */ new Map(),
+      mainComponents: /* @__PURE__ */ new Map(),
+      variableDisplayNames: /* @__PURE__ */ new Map(),
+      styleDisplayNames: /* @__PURE__ */ new Map()
+    };
+  }
+  async function serializeTree(node, depth, ctx, withRefs = true) {
+    const usage = { variables: /* @__PURE__ */ new Set(), styles: /* @__PURE__ */ new Set() };
+    const out = await serializeNodeInner(node, depth, ctx, usage);
+    if (withRefs && ctx.detail !== "minimal") {
+      const refs = await buildRefs(usage, ctx);
+      if (refs) out.refs = refs;
+    }
+    return out;
+  }
+  async function serializeNode(node, depth, detail) {
+    return serializeTree(node, depth, createContext(detail), false);
+  }
+  async function serializeNodeInner(node, depth, ctx, usage) {
+    const n = node;
+    const out = { id: n.id, name: n.name, type: n.type };
+    const bounds = getBounds(n);
+    if (bounds) out.bounds = bounds;
+    if ("visible" in n) out.visible = n.visible;
+    if (safe(() => n.locked) === true) out.locked = true;
+    if (safe(() => n.isMask) === true) {
+      out.isMask = true;
+      const maskType = safe(() => n.maskType);
+      if (typeof maskType === "string" && maskType !== "ALPHA") out.maskType = maskType;
+    }
+    if (ctx.detail !== "minimal") {
+      const pluginData = readPluginData(n);
+      if (pluginData) out.pluginData = pluginData;
+      out.styles = await serializeStyles(n, ctx, usage);
+      await addComponentInfo(n, out, ctx);
+      const vars = await collectVars(n, ctx, usage);
+      if (vars) out.vars = vars;
+    }
+    if (n.type === "TEXT") {
+      out.characters = n.characters;
+      if (ctx.detail !== "minimal") out.text = await serializeText(n, ctx, usage);
+    }
+    if (depth > 0 && Array.isArray(safe(() => n.children))) {
+      out.children = await Promise.all(n.children.map((child) => serializeNodeInner(child, depth - 1, ctx, usage)));
+    }
+    return out;
+  }
+  function readPluginData(n) {
+    if (typeof n.getPluginData !== "function") return void 0;
+    const data = {};
+    for (const key of ["screenKey", "route", "screenType"]) {
+      const value = safe(() => n.getPluginData(key));
+      if (value) data[key] = value;
+    }
+    return Object.keys(data).length > 0 ? data : void 0;
+  }
+  async function serializeStyles(n, ctx, usage) {
+    const styles = {};
+    const fills = safe(() => n.fills);
+    if (Array.isArray(fills) && fills.length > 0) styles.fills = serializePaints(fills, ctx.detail);
+    const strokes = safe(() => n.strokes);
+    if (Array.isArray(strokes) && strokes.length > 0) {
+      styles.strokes = serializePaints(strokes, ctx.detail);
+      const stroke = serializeStrokeGeometry(n);
+      if (stroke) styles.stroke = stroke;
+    }
+    const opacity = safe(() => n.opacity);
+    if (typeof opacity === "number" && opacity !== 1) styles.opacity = round(opacity);
+    const blendMode = safe(() => n.blendMode);
+    if (typeof blendMode === "string" && blendMode !== "PASS_THROUGH" && blendMode !== "NORMAL") styles.blendMode = blendMode;
+    const rotation = safe(() => n.rotation);
+    if (typeof rotation === "number" && round(rotation) !== 0) styles.rotation = round(rotation);
+    if ("cornerRadius" in n || "topLeftRadius" in n) {
+      const radius = safe(() => n.cornerRadius);
+      if (isMixed(radius)) {
+        styles.radii = ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"].map((key) => numberOr(safe(() => n[key]), 0));
+      } else if (typeof radius === "number" && (radius !== 0 || hasRadiusBinding(n))) {
+        styles.cornerRadius = radius;
+      }
+      const smoothing = safe(() => n.cornerSmoothing);
+      if (typeof smoothing === "number" && smoothing !== 0) styles.cornerSmoothing = round(smoothing);
+    }
+    const effects = safe(() => n.effects);
+    if (Array.isArray(effects) && effects.length > 0) styles.effects = effects.map(serializeEffect);
+    for (const [field, outKey] of [["fillStyleId", "fillStyle"], ["strokeStyleId", "strokeStyle"], ["effectStyleId", "effectStyle"], ["gridStyleId", "gridStyle"]]) {
+      const styleRef = await resolveStyleField(n, field, ctx, usage);
+      if (styleRef) styles[outKey] = styleRef;
+    }
+    if (safe(() => n.clipsContent) === true) styles.clipsContent = true;
+    const autoLayout = serializeAutoLayout(n);
+    if (autoLayout) styles.autoLayout = autoLayout;
+    const layout = serializeLayoutChild(n);
+    if (layout) styles.layout = layout;
+    return styles;
+  }
+  function serializeStrokeGeometry(n) {
+    const stroke = {};
+    const weight = safe(() => n.strokeWeight);
+    if (isMixed(weight)) {
+      stroke.weights = ["strokeTopWeight", "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight"].map((key) => numberOr(safe(() => n[key]), 0));
+    } else if (typeof weight === "number") {
+      stroke.weight = weight;
+    }
+    const align = safe(() => n.strokeAlign);
+    if (typeof align === "string") stroke.align = align;
+    const dash = safe(() => n.dashPattern);
+    if (Array.isArray(dash) && dash.length > 0) stroke.dash = [...dash];
+    const cap = safe(() => n.strokeCap);
+    if (typeof cap === "string" && cap !== "NONE") stroke.cap = cap;
+    const join = safe(() => n.strokeJoin);
+    if (typeof join === "string" && join !== "MITER") stroke.join = join;
+    return Object.keys(stroke).length > 0 ? stroke : void 0;
+  }
+  function hasAutoLayout(n) {
+    if (!n) return false;
+    const mode = safe(() => n.layoutMode);
+    return typeof mode === "string" && mode !== "NONE";
+  }
+  function serializeAutoLayout(n) {
+    if (!hasAutoLayout(n)) return void 0;
+    const block = {
+      layoutMode: n.layoutMode,
+      paddingTop: safe(() => n.paddingTop),
+      paddingRight: safe(() => n.paddingRight),
+      paddingBottom: safe(() => n.paddingBottom),
+      paddingLeft: safe(() => n.paddingLeft),
+      itemSpacing: safe(() => n.itemSpacing),
+      primaryAxisAlignItems: safe(() => n.primaryAxisAlignItems),
+      counterAxisAlignItems: safe(() => n.counterAxisAlignItems)
+    };
+    const wrap = safe(() => n.layoutWrap);
+    if (wrap === "WRAP") {
+      block.layoutWrap = wrap;
+      const counterSpacing = safe(() => n.counterAxisSpacing);
+      if (typeof counterSpacing === "number" && counterSpacing !== 0) block.counterAxisSpacing = counterSpacing;
+      const alignContent = safe(() => n.counterAxisAlignContent);
+      if (typeof alignContent === "string" && alignContent !== "AUTO") block.counterAxisAlignContent = alignContent;
+    }
+    if (safe(() => n.itemReverseZIndex) === true) block.itemReverseZIndex = true;
+    if (safe(() => n.strokesIncludedInLayout) === true) block.strokesIncludedInLayout = true;
+    return block;
+  }
+  function serializeLayoutChild(n) {
+    const layout = {};
+    const parent = safe(() => n.parent);
+    const inAutoLayout = hasAutoLayout(parent);
+    if (inAutoLayout || hasAutoLayout(n)) {
+      const horizontal = safe(() => n.layoutSizingHorizontal);
+      const vertical = safe(() => n.layoutSizingVertical);
+      if (typeof horizontal === "string") layout.horizontal = horizontal;
+      if (typeof vertical === "string") layout.vertical = vertical;
+    }
+    if (inAutoLayout) {
+      const grow = safe(() => n.layoutGrow);
+      if (typeof grow === "number" && grow !== 0) layout.grow = grow;
+      if (safe(() => n.layoutAlign) === "STRETCH") layout.align = "STRETCH";
+      if (safe(() => n.layoutPositioning) === "ABSOLUTE") layout.positioning = "ABSOLUTE";
+    }
+    for (const key of ["minWidth", "maxWidth", "minHeight", "maxHeight"]) {
+      const value = safe(() => n[key]);
+      if (typeof value === "number") layout[key] = value;
+    }
+    return Object.keys(layout).length > 0 ? layout : void 0;
+  }
+  function hasRadiusBinding(n) {
+    const bound = safe(() => n.boundVariables);
+    if (!bound) return false;
+    return ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius", "cornerRadius"].some((key) => bound[key]);
+  }
+  function serializePaints(paints, detail = "compact") {
+    return paints.map((paint) => serializePaint(paint, detail));
+  }
+  function serializePaint(paint, detail) {
+    var _a;
+    const hidden = paint.visible === false;
+    const blendMode = typeof paint.blendMode === "string" && paint.blendMode !== "NORMAL" ? paint.blendMode : void 0;
+    if (paint.type === "SOLID") {
+      const color = colorHex(paint.color, (_a = paint.opacity) != null ? _a : 1);
+      if (!hidden && !blendMode) return color;
+      const out2 = { color };
+      if (hidden) out2.visible = false;
+      if (blendMode) out2.blendMode = blendMode;
+      return out2;
+    }
+    const out = { type: paint.type };
+    if (hidden) out.visible = false;
+    if (typeof paint.opacity === "number" && paint.opacity !== 1) out.opacity = round(paint.opacity);
+    if (blendMode) out.blendMode = blendMode;
+    if (typeof paint.type === "string" && paint.type.startsWith("GRADIENT_")) {
+      out.stops = (paint.gradientStops || []).map((stop) => {
+        var _a2, _b;
+        return {
+          color: colorHex(stop.color, (_b = (_a2 = stop.color) == null ? void 0 : _a2.a) != null ? _b : 1),
+          position: round(stop.position)
+        };
+      });
+      if (Array.isArray(paint.gradientTransform)) {
+        const handles = gradientHandles(paint.gradientTransform);
+        if (handles) out.handles = handles;
+        if (detail === "full") out.gradientTransform = paint.gradientTransform.map((row) => row.map((value) => round(value, 4)));
+      }
+    } else if (paint.type === "IMAGE" || paint.type === "VIDEO") {
+      if (paint.imageHash) out.imageHash = paint.imageHash;
+      if (paint.videoHash) out.videoHash = paint.videoHash;
+      if (paint.scaleMode) out.scaleMode = paint.scaleMode;
+      if (paint.scaleMode === "TILE" && typeof paint.scalingFactor === "number" && paint.scalingFactor !== 1) out.scalingFactor = round(paint.scalingFactor);
+      if (typeof paint.rotation === "number" && paint.rotation !== 0) out.rotation = paint.rotation;
+      if (detail === "full") {
+        if (paint.filters) {
+          const filters = Object.fromEntries(Object.entries(paint.filters).filter(([, value]) => typeof value === "number" && value !== 0));
+          if (Object.keys(filters).length > 0) out.filters = filters;
+        }
+        if (paint.scaleMode === "CROP" && Array.isArray(paint.imageTransform)) out.imageTransform = paint.imageTransform;
+      }
+    }
+    return out;
+  }
+  function gradientHandles(transform) {
+    const [[a, b, c], [d, e, f]] = transform;
+    const det = a * e - b * d;
+    if (!det) return void 0;
+    const invert = (x, y) => {
+      const px = x - c;
+      const py = y - f;
+      return [round((e * px - b * py) / det, 4), round((-d * px + a * py) / det, 4)];
+    };
+    return [invert(0, 0.5), invert(1, 0.5), invert(0, 1)];
+  }
+  function serializeEffect(effect) {
+    var _a;
+    const out = { type: effect.type };
+    if (effect.visible === false) out.visible = false;
+    if (effect.color) out.color = colorHex(effect.color, (_a = effect.color.a) != null ? _a : 1);
+    if (effect.offset && (effect.offset.x || effect.offset.y)) out.offset = { x: round(effect.offset.x), y: round(effect.offset.y) };
+    if (typeof effect.radius === "number" && effect.radius !== 0) out.radius = round(effect.radius);
+    if (typeof effect.spread === "number" && effect.spread !== 0) out.spread = round(effect.spread);
+    if (typeof effect.blendMode === "string" && effect.blendMode !== "NORMAL") out.blendMode = effect.blendMode;
+    if (effect.showShadowBehindNode === true) out.showShadowBehindNode = true;
+    if (typeof effect.blurType === "string" && effect.blurType !== "NORMAL") {
+      out.blurType = effect.blurType;
+      for (const key of ["startRadius", "startOffset", "endOffset"]) if (effect[key] != null) out[key] = effect[key];
+    }
+    for (const [key, value] of Object.entries(effect)) {
+      if (key in out || key === "boundVariables" || ["visible", "color", "offset", "radius", "spread", "blendMode", "showShadowBehindNode", "blurType"].includes(key)) continue;
+      if (value == null || value === false || value === 0) continue;
+      if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") out[key] = value;
+    }
+    return out;
+  }
+  var TEXT_SEGMENT_FIELDS = ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills", "textStyleId", "fillStyleId"];
+  async function serializeText(t, ctx, usage) {
+    const text = {};
+    const mixed = [];
+    for (const field of ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing"]) {
+      const value = safe(() => t[field]);
+      if (value === void 0) continue;
+      if (isMixed(value)) {
+        mixed.push(field);
+        text[field] = "mixed";
+      } else {
+        text[field] = value;
+      }
+    }
+    const alignH = safe(() => t.textAlignHorizontal);
+    if (alignH !== void 0) text.textAlignHorizontal = isMixed(alignH) ? "mixed" : alignH;
+    const alignV = safe(() => t.textAlignVertical);
+    if (typeof alignV === "string" && alignV !== "TOP") text.textAlignVertical = alignV;
+    for (const [field, defaultValue] of [["textCase", "ORIGINAL"], ["textDecoration", "NONE"]]) {
+      const value = safe(() => t[field]);
+      if (isMixed(value)) {
+        mixed.push(field);
+        text[field] = "mixed";
+      } else if (typeof value === "string" && value !== defaultValue) {
+        text[field] = value;
+      }
+    }
+    const autoResize = safe(() => t.textAutoResize);
+    if (typeof autoResize === "string") text.textAutoResize = autoResize;
+    for (const field of ["paragraphSpacing", "paragraphIndent"]) {
+      const value = safe(() => t[field]);
+      if (typeof value === "number" && value !== 0) text[field] = value;
+    }
+    if (safe(() => t.textTruncation) === "ENDING") text.textTruncation = "ENDING";
+    const maxLines = safe(() => t.maxLines);
+    if (typeof maxLines === "number") text.maxLines = maxLines;
+    const leadingTrim = safe(() => t.leadingTrim);
+    if (typeof leadingTrim === "string" && leadingTrim !== "NONE") text.leadingTrim = leadingTrim;
+    const textStyleId = safe(() => t.textStyleId);
+    if (isMixed(textStyleId)) {
+      mixed.push("textStyleId");
+      text.textStyle = "mixed";
+    } else if (typeof textStyleId === "string" && textStyleId) {
+      text.textStyle = await resolveStyle(textStyleId, ctx, usage);
+    }
+    if (isMixed(safe(() => t.fills))) mixed.push("fills");
+    if (isMixed(safe(() => t.fillStyleId))) mixed.push("fillStyleId");
+    if (mixed.length > 0 && typeof t.getStyledTextSegments === "function") {
+      const fields = TEXT_SEGMENT_FIELDS.filter((field) => mixed.includes(field));
+      const segments = safe(() => t.getStyledTextSegments(fields));
+      if (Array.isArray(segments)) {
+        text.segments = await Promise.all(segments.map((segment) => serializeTextSegment(segment, fields, ctx, usage)));
+      }
+    }
+    return text;
+  }
+  async function serializeTextSegment(segment, fields, ctx, usage) {
+    const out = { start: segment.start, end: segment.end, characters: segment.characters };
+    for (const field of fields) {
+      const value = segment[field];
+      if (value === void 0) continue;
+      if (field === "fills") {
+        out.fills = serializePaints(value, ctx.detail);
+        const fillVars = await paintVars(value, ctx, usage);
+        if (fillVars) out.vars = { fills: fillVars };
+      } else if (field === "textStyleId") {
+        if (value) out.textStyle = await resolveStyle(value, ctx, usage);
+      } else if (field === "fillStyleId") {
+        if (value) out.fillStyle = await resolveStyle(value, ctx, usage);
+      } else {
+        out[field] = value;
+      }
+    }
+    return out;
+  }
+  async function addComponentInfo(n, out, ctx) {
+    const parent = safe(() => n.parent);
+    const isVariant = n.type === "COMPONENT" && (parent == null ? void 0 : parent.type) === "COMPONENT_SET";
+    if (n.type === "INSTANCE") {
+      const main = await getMainComponent(n, ctx);
+      if (main) out.component = describeMainComponent(main);
+      const props = safe(() => n.componentProperties);
+      if (props && typeof props === "object" && Object.keys(props).length > 0) {
+        const serialized = {};
+        for (const [name, prop] of Object.entries(props)) {
+          const entry = { type: prop.type, value: prop.value };
+          if (prop.type === "INSTANCE_SWAP" && typeof prop.value === "string") {
+            const swapName = await nodeName(prop.value, ctx);
+            if (swapName) entry.name = swapName;
+          }
+          serialized[name] = entry;
+        }
+        out.componentProperties = serialized;
+      }
+    }
+    if (n.type === "COMPONENT" || n.type === "COMPONENT_SET") {
+      const key = safe(() => n.key);
+      if (key) out.key = key;
+      if (safe(() => n.remote) === true) out.remote = true;
+      const description = safe(() => n.description);
+      if (description) out.description = description;
+    }
+    if (n.type === "COMPONENT_SET" || n.type === "COMPONENT" && !isVariant) {
+      const definitions = safe(() => n.componentPropertyDefinitions);
+      if (definitions && typeof definitions === "object" && Object.keys(definitions).length > 0) {
+        out.componentPropertyDefinitions = await serializePropertyDefinitions(definitions, ctx);
+      }
+    }
+    if (isVariant) {
+      const variantProperties = safe(() => n.variantProperties);
+      if (variantProperties && typeof variantProperties === "object") out.variantProperties = variantProperties;
+    }
+    const references = safe(() => n.componentPropertyReferences);
+    if (references && typeof references === "object" && Object.keys(references).length > 0) {
+      out.componentPropertyReferences = __spreadValues({}, references);
+    }
+  }
+  function describeMainComponent(main) {
+    const component = { id: main.id, name: main.name };
+    const key = safe(() => main.key);
+    if (key) component.key = key;
+    if (safe(() => main.remote) === true) component.remote = true;
+    const parent = safe(() => main.parent);
+    if ((parent == null ? void 0 : parent.type) === "COMPONENT_SET") {
+      const set = { id: parent.id, name: parent.name };
+      const setKey = safe(() => parent.key);
+      if (setKey) set.key = setKey;
+      component.set = set;
+    }
+    return component;
+  }
+  async function serializePropertyDefinitions(definitions, ctx) {
+    const out = {};
+    for (const [name, definition] of Object.entries(definitions)) {
+      const entry = { type: definition.type, defaultValue: definition.defaultValue };
+      if (definition.type === "INSTANCE_SWAP" && ctx && typeof definition.defaultValue === "string") {
+        const defaultName = await nodeName(definition.defaultValue, ctx);
+        if (defaultName) entry.defaultName = defaultName;
+      }
+      if (Array.isArray(definition.variantOptions) && definition.variantOptions.length > 0) entry.variantOptions = [...definition.variantOptions];
+      if (Array.isArray(definition.preferredValues) && definition.preferredValues.length > 0) entry.preferredValues = definition.preferredValues;
+      out[name] = entry;
+    }
+    return out;
+  }
+  function getMainComponent(n, ctx) {
+    let pending = ctx.mainComponents.get(n.id);
+    if (!pending) {
+      pending = (async () => {
+        var _a;
+        try {
+          if (typeof n.getMainComponentAsync === "function") return await n.getMainComponentAsync();
+          return (_a = n.mainComponent) != null ? _a : null;
+        } catch (e) {
+          return null;
+        }
+      })();
+      ctx.mainComponents.set(n.id, pending);
+    }
+    return pending;
+  }
+  async function nodeName(id, ctx) {
+    let pending = ctx.nodes.get(id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          return await figma.getNodeByIdAsync(id);
+        } catch (e) {
+          return null;
+        }
+      })();
+      ctx.nodes.set(id, pending);
+    }
+    const node = await pending;
+    if (!node) return void 0;
+    const parent = safe(() => node.parent);
+    return (parent == null ? void 0 : parent.type) === "COMPONENT_SET" ? `${parent.name} / ${node.name}` : node.name;
+  }
+  function isAlias(value) {
+    return !!value && typeof value === "object" && typeof value.id === "string" && (value.type === "VARIABLE_ALIAS" || value.type === void 0);
+  }
+  async function paintVars(paints, ctx, usage) {
+    const names = await Promise.all(paints.map((paint) => {
+      var _a;
+      const alias = (_a = paint == null ? void 0 : paint.boundVariables) == null ? void 0 : _a.color;
+      return isAlias(alias) ? resolveVariable(alias.id, ctx, usage) : Promise.resolve(null);
+    }));
+    return names.some((name) => name != null) ? names : void 0;
+  }
+  async function collectVars(n, ctx, usage) {
+    const vars = {};
+    for (const field of ["fills", "strokes"]) {
+      const paints = safe(() => n[field]);
+      if (!Array.isArray(paints)) continue;
+      const names = await paintVars(paints, ctx, usage);
+      if (names) vars[field] = names;
+    }
+    const effects = safe(() => n.effects);
+    if (Array.isArray(effects)) {
+      const effectVars = await Promise.all(effects.map(async (effect) => {
+        const bound2 = effect == null ? void 0 : effect.boundVariables;
+        if (!bound2 || typeof bound2 !== "object") return null;
+        const record = {};
+        for (const [key, alias] of Object.entries(bound2)) if (isAlias(alias)) record[key] = await resolveVariable(alias.id, ctx, usage);
+        return Object.keys(record).length > 0 ? record : null;
+      }));
+      if (effectVars.some((entry) => entry != null)) vars.effects = effectVars;
+    }
+    const bound = safe(() => n.boundVariables);
+    if (bound && typeof bound === "object") {
+      for (const [field, value] of Object.entries(bound)) {
+        if (field === "fills" || field === "strokes" || field === "effects" || field === "textRangeFills") continue;
+        if (isAlias(value)) {
+          vars[field] = await resolveVariable(value.id, ctx, usage);
+        } else if (Array.isArray(value)) {
+          const names = await Promise.all(value.map((alias) => isAlias(alias) ? resolveVariable(alias.id, ctx, usage) : Promise.resolve(null)));
+          if (names.length === 0) continue;
+          vars[field] = names.every((name) => name === names[0]) ? names[0] : names;
+        } else if (value && typeof value === "object") {
+          const record = {};
+          for (const [key, alias] of Object.entries(value)) if (isAlias(alias)) record[key] = await resolveVariable(alias.id, ctx, usage);
+          if (Object.keys(record).length > 0) vars[field] = record;
+        }
+      }
+    }
+    collapseSame(vars, ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"], "cornerRadius");
+    collapseSame(vars, ["strokeTopWeight", "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight"], "strokeWeight");
+    return Object.keys(vars).length > 0 ? vars : void 0;
+  }
+  function collapseSame(vars, keys, into) {
+    if (!keys.every((key) => typeof vars[key] === "string")) return;
+    const first = vars[keys[0]];
+    if (!keys.every((key) => vars[key] === first)) return;
+    for (const key of keys) delete vars[key];
+    if (vars[into] === void 0) vars[into] = first;
+  }
+  function lookupVariable(id, ctx) {
+    let pending = ctx.variables.get(id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const api = figma.variables;
+          if (!api || typeof api.getVariableByIdAsync !== "function") return null;
+          const variable = await api.getVariableByIdAsync(id);
+          if (!variable) return null;
+          let collection;
+          const collectionNode = await lookupCollection(variable.variableCollectionId, ctx);
+          if (collectionNode == null ? void 0 : collectionNode.name) collection = collectionNode.name;
+          const info = { id, name: variable.name, display: variable.name, collection, type: variable.resolvedType };
+          if (variable.key) info.key = variable.key;
+          if (variable.remote === true) info.remote = true;
+          info.display = uniqueDisplay(ctx.variableDisplayNames, id, variable.name, collection);
+          return info;
+        } catch (e) {
+          return null;
+        }
+      })();
+      ctx.variables.set(id, pending);
+    }
+    return pending;
+  }
+  function lookupCollection(id, ctx) {
+    if (!id) return Promise.resolve(null);
+    let pending = ctx.collections.get(id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const api = figma.variables;
+          if (!api || typeof api.getVariableCollectionByIdAsync !== "function") return null;
+          return await api.getVariableCollectionByIdAsync(id);
+        } catch (e) {
+          return null;
+        }
+      })();
+      ctx.collections.set(id, pending);
+    }
+    return pending;
+  }
+  async function resolveVariable(id, ctx, usage) {
+    const info = await lookupVariable(id, ctx);
+    if (!info) return id;
+    usage.variables.add(id);
+    return info.display;
+  }
+  function uniqueDisplay(registry, id, name, qualifier) {
+    const existing = registry.get(name);
+    if (existing === void 0 || existing === id) {
+      registry.set(name, id);
+      return name;
+    }
+    const qualified = `${name} (${qualifier || id})`;
+    registry.set(qualified, id);
+    return qualified;
+  }
+  function collectBoundVariableIds(n, into) {
+    const visit = (value, depth) => {
+      if (!value || typeof value !== "object" || depth > 4) return;
+      if (isAlias(value) && value.type === "VARIABLE_ALIAS") {
+        into.add(value.id);
+        return;
+      }
+      for (const child of Array.isArray(value) ? value : Object.values(value)) visit(child, depth + 1);
+    };
+    visit(safe(() => n.boundVariables), 0);
+    for (const field of ["fills", "strokes", "effects"]) {
+      const list = safe(() => n[field]);
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        visit(item == null ? void 0 : item.boundVariables, 0);
+        if (Array.isArray(item == null ? void 0 : item.gradientStops)) for (const stop of item.gradientStops) visit(stop == null ? void 0 : stop.boundVariables, 0);
+      }
+    }
+  }
+  async function describeVariable(id, ctx) {
+    return lookupVariable(id, ctx);
+  }
+  async function resolveStyleField(n, field, ctx, usage) {
+    const id = safe(() => n[field]);
+    if (isMixed(id)) return "mixed";
+    if (typeof id !== "string" || !id) return void 0;
+    return resolveStyle(id, ctx, usage);
+  }
+  async function resolveStyle(id, ctx, usage) {
+    let pending = ctx.styles.get(id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const style = typeof figma.getStyleByIdAsync === "function" ? await figma.getStyleByIdAsync(id) : null;
+          if (!style) return null;
+          const info2 = { id, name: style.name, display: style.name, type: style.type };
+          if (style.key) info2.key = style.key;
+          if (style.remote === true) info2.remote = true;
+          info2.display = uniqueDisplay(ctx.styleDisplayNames, id, style.name, style.type);
+          return info2;
+        } catch (e) {
+          return null;
+        }
+      })();
+      ctx.styles.set(id, pending);
+    }
+    const info = await pending;
+    if (!info) return id;
+    usage.styles.add(id);
+    return info.display;
+  }
+  async function buildRefs(usage, ctx) {
+    const full = ctx.detail === "full";
+    const refs = {};
+    if (usage.variables.size > 0) {
+      const variables = {};
+      for (const id of usage.variables) {
+        const info = await ctx.variables.get(id);
+        if (!info) continue;
+        const entry = {};
+        if (info.collection) entry.collection = info.collection;
+        if (info.type) entry.type = info.type;
+        if (info.remote) entry.remote = true;
+        if (full) {
+          entry.id = info.id;
+          if (info.key) entry.key = info.key;
+        }
+        variables[info.display] = entry;
+      }
+      refs.variables = sortKeys(variables);
+    }
+    if (usage.styles.size > 0) {
+      const styles = {};
+      for (const id of usage.styles) {
+        const info = await ctx.styles.get(id);
+        if (!info) continue;
+        const entry = {};
+        if (info.type) entry.type = info.type;
+        if (info.remote) entry.remote = true;
+        if (full) {
+          entry.id = info.id;
+          if (info.key) entry.key = info.key;
+        }
+        styles[info.display] = entry;
+      }
+      refs.styles = sortKeys(styles);
+    }
+    return Object.keys(refs).length > 0 ? refs : void 0;
+  }
+  function sortKeys(record) {
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+  }
+  var MAX_VARIANTS_LISTED = 100;
+  async function summarizeComponent(node) {
+    const out = { id: node.id, key: safe(() => node.key), name: node.name, type: node.type };
+    const page = pageName(node);
+    if (page) out.page = page;
+    const description = safe(() => node.description);
+    if (description) out.description = description;
+    const bounds = getBounds(node);
+    if (bounds) out.bounds = bounds;
+    const definitions = safe(() => node.componentPropertyDefinitions);
+    if (definitions && typeof definitions === "object" && Object.keys(definitions).length > 0) {
+      out.componentPropertyDefinitions = await serializePropertyDefinitions(definitions);
+    }
+    if (node.type === "COMPONENT_SET") {
+      const variants = (safe(() => node.children) || []).filter((child) => child.type === "COMPONENT");
+      out.variantCount = variants.length;
+      out.variants = variants.slice(0, MAX_VARIANTS_LISTED).map((variant) => {
+        const entry = { id: variant.id, key: safe(() => variant.key), name: variant.name };
+        const variantDescription = safe(() => variant.description);
+        if (variantDescription) entry.description = variantDescription;
+        return entry;
+      });
+    }
+    return out;
+  }
+  function pageName(node) {
+    let current = safe(() => node.parent);
+    while (current) {
+      if (current.type === "PAGE") return current.name;
+      current = safe(() => current.parent);
+    }
+    return void 0;
+  }
+  function safe(read) {
+    try {
+      return read();
+    } catch (e) {
+      return void 0;
+    }
+  }
+  function getBounds(node) {
+    if (node && "x" in node && "y" in node && "width" in node && "height" in node) {
+      return { x: round(node.x), y: round(node.y), width: round(node.width), height: round(node.height) };
+    }
+    return void 0;
+  }
+  function round(value, digits = 2) {
+    const factor = 10 ** digits;
+    return Math.round(value * factor) / factor;
+  }
+  function isMixed(value) {
+    return typeof value === "symbol";
+  }
+  function toHex(color) {
+    return `#${[color.r, color.g, color.b].map((channel) => Math.round(channel * 255).toString(16).padStart(2, "0")).join("")}`;
+  }
+  function colorHex(color, alpha) {
+    const hex = toHex(color);
+    return alpha === 1 ? hex : `${hex}${Math.round(alpha * 255).toString(16).padStart(2, "0")}`;
+  }
+  function numberOr(value, fallback) {
+    return typeof value === "number" ? value : fallback;
+  }
+
   // plugin/src/code.ts
   figma.showUI(__html__, { width: 280, height: 156 });
   figma.ui.onmessage = async (message) => {
@@ -65,10 +771,12 @@
         return getMetadata();
       case "get_pages":
         return getPages();
-      case "get_selection":
-        return Promise.all(figma.currentPage.selection.map((node) => serializeNode(node, 1, "compact")));
+      case "get_selection": {
+        const ctx = createContext("compact");
+        return Promise.all(figma.currentPage.selection.map((node) => serializeTree(node, 1, ctx)));
+      }
       case "get_node":
-        return serializeNode(await requireNode(String(params.nodeId)), Number((_a = params.depth) != null ? _a : 2), "full");
+        return serializeTree(await requireNode(String(params.nodeId)), Number((_a = params.depth) != null ? _a : 2), createContext("full"));
       case "get_nodes_info":
         return getNodesInfo(params);
       case "get_design_context":
@@ -88,7 +796,7 @@
       case "get_styles":
         return getStyles();
       case "get_variable_defs":
-        return getVariableDefs();
+        return getVariableDefs(params);
       case "get_local_components":
         return getLocalComponents();
       case "get_annotations":
@@ -241,9 +949,10 @@
     const depth = clamp(Number((_a = params.depth) != null ? _a : 2), 0, 6);
     const detail = parseDetail(params.detail);
     if (depth > 0) await loadAllPagesForTraversal();
+    const ctx = createContext(detail);
     return {
       fileName: figma.root.name,
-      pages: await Promise.all(figma.root.children.map((page) => serializeNode(page, depth, detail)))
+      pages: await Promise.all(figma.root.children.map((page) => serializeTree(page, depth, ctx)))
     };
   }
   function getMetadata() {
@@ -265,17 +974,22 @@
   }
   async function getNodesInfo(params) {
     const nodes = await requireSceneNodes(getNodeIds(params));
+    const ctx = createContext(parseDetail(params.detail));
     return Promise.all(nodes.map((node) => {
       var _a;
-      return serializeNode(node, Number((_a = params.depth) != null ? _a : 1), parseDetail(params.detail));
+      return serializeTree(node, Number((_a = params.depth) != null ? _a : 1), ctx);
     }));
   }
   async function getDesignContext(params) {
     var _a;
     const depth = clamp(Number((_a = params.depth) != null ? _a : 2), 0, 6);
-    const detail = parseDetail(params.detail);
+    const ctx = createContext(parseDetail(params.detail));
+    if (!(typeof params.nodeId === "string" && params.nodeId) && Array.isArray(params.nodeIds) && params.nodeIds.length > 0) {
+      const nodes = await Promise.all(getNodeIds(params).map(requireNode));
+      return Promise.all(nodes.map((node) => serializeTree(node, depth, ctx)));
+    }
     const root = typeof params.nodeId === "string" && params.nodeId ? await requireNode(params.nodeId) : figma.currentPage.selection[0] || figma.currentPage;
-    return serializeNode(root, depth, detail);
+    return serializeTree(root, depth, ctx);
   }
   async function searchNodes(params) {
     var _a;
@@ -284,12 +998,13 @@
     const types = Array.isArray(params.types) ? new Set(params.types.map(String)) : null;
     const root = await getSearchRoot(params);
     const results = [];
+    const ctx = createContext("compact");
     await walk(root, async (node) => {
       if (results.length >= limit) return;
-      if (!("name" in node) || !("type" in node)) return;
+      if (!("name" in node) || !("type" in node) || node.type === "DOCUMENT") return;
       if (query && !node.name.toLowerCase().includes(query)) return;
       if (types && !types.has(node.type)) return;
-      results.push(await serializeNode(node, 0, "compact"));
+      results.push(await serializeTree(node, 0, ctx, false));
     });
     return { query, count: results.length, results };
   }
@@ -298,17 +1013,38 @@
     const root = await getSearchRoot(params);
     const limit = clamp(Number((_a = params.limit) != null ? _a : 500), 1, 2e3);
     const results = [];
+    const styleNames = /* @__PURE__ */ new Map();
+    const styleName = (id) => {
+      if (!styleNames.has(id)) {
+        styleNames.set(id, (async () => {
+          var _a2;
+          try {
+            return (_a2 = await figma.getStyleByIdAsync(id)) == null ? void 0 : _a2.name;
+          } catch (e) {
+            return void 0;
+          }
+        })());
+      }
+      return styleNames.get(id);
+    };
     await walk(root, async (node) => {
       if (results.length >= limit || node.type !== "TEXT") return;
       const text = node;
-      results.push({
+      const entry = {
         id: text.id,
         name: text.name,
         characters: text.characters,
         bounds: getBounds(text),
         fontName: isMixed(text.fontName) ? "mixed" : text.fontName,
         fontSize: isMixed(text.fontSize) ? "mixed" : text.fontSize
-      });
+      };
+      const textStyleId = text.textStyleId;
+      if (isMixed(textStyleId)) entry.textStyle = "mixed";
+      else if (typeof textStyleId === "string" && textStyleId) entry.textStyle = await styleName(textStyleId) || textStyleId;
+      const fills = text.fills;
+      if (isMixed(fills)) entry.fills = "mixed";
+      else if (Array.isArray(fills) && fills.length > 0) entry.fills = serializePaints(fills);
+      results.push(entry);
     });
     return { count: results.length, results };
   }
@@ -319,9 +1055,10 @@
     const root = await getSearchRoot(params);
     const limit = clamp(Number((_a = params.limit) != null ? _a : 500), 1, 2e3);
     const results = [];
+    const ctx = createContext("compact");
     await walk(root, async (node) => {
       if (results.length >= limit || !types.has(node.type)) return;
-      results.push(await serializeNode(node, 0, "compact"));
+      results.push(await serializeTree(node, 0, ctx, false));
     });
     return { types: Array.from(types), count: results.length, results };
   }
@@ -342,7 +1079,7 @@
     };
   }
   async function getFonts(params) {
-    const root = params.nodeId ? await requireNode(String(params.nodeId)) : figma.currentPage;
+    const root = await getSearchRoot(params);
     const used = /* @__PURE__ */ new Map();
     await walk(root, async (node) => {
       if (node.type !== "TEXT") return;
@@ -368,9 +1105,10 @@
       gridStyles: grid.map(serializeStyle)
     };
   }
-  async function getVariableDefs() {
+  async function getVariableDefs(params = {}) {
     const api = getVariablesApi();
     if (!api) return { collections: [], variables: [], warning: "Variables API is not available in this Figma runtime." };
+    if (typeof params.nodeId === "string" && params.nodeId) return getUsedVariableDefs(await requireNode(params.nodeId));
     const collections = await callMaybeAsync(api, "getLocalVariableCollections");
     const variables = await callMaybeAsync(api, "getLocalVariables");
     return {
@@ -378,12 +1116,66 @@
       variables: (variables || []).map(serializeVariable)
     };
   }
+  async function getUsedVariableDefs(root) {
+    const ids = /* @__PURE__ */ new Set();
+    await walk(root, async (node) => collectBoundVariableIds(node, ids));
+    const ctx = createContext("full");
+    const api = getVariablesApi();
+    const variables = [];
+    const collections = /* @__PURE__ */ new Map();
+    for (const id of ids) {
+      let variable = null;
+      try {
+        variable = await api.getVariableByIdAsync(id);
+      } catch (e) {
+        variable = null;
+      }
+      if (!variable) {
+        variables.push({ id, unresolved: true });
+        continue;
+      }
+      const info = await describeVariable(id, ctx);
+      const entry = __spreadValues({}, serializeVariable(variable));
+      if (info == null ? void 0 : info.collection) entry.collection = info.collection;
+      if (variable.remote === true) entry.remote = true;
+      variables.push(entry);
+      const collectionId = variable.variableCollectionId;
+      if (collectionId && !collections.has(collectionId)) {
+        try {
+          const collection = await api.getVariableCollectionByIdAsync(collectionId);
+          if (collection) {
+            const serialized = serializeVariableCollection(collection);
+            if (collection.remote === true) serialized.remote = true;
+            collections.set(collectionId, serialized);
+          }
+        } catch (e) {
+        }
+      }
+    }
+    return { nodeId: root.id, collections: Array.from(collections.values()), variables };
+  }
   async function getLocalComponents() {
-    const components = typeof figma.getLocalComponentsAsync === "function" ? await figma.getLocalComponentsAsync() : typeof figma.getLocalComponents === "function" ? figma.getLocalComponents() : [];
-    return { components: components.map((component) => serializeComponent(component)) };
+    var _a;
+    await loadAllPagesForTraversal();
+    const root = figma.root;
+    let nodes;
+    if (typeof root.findAllWithCriteria === "function") {
+      nodes = root.findAllWithCriteria({ types: ["COMPONENT_SET", "COMPONENT"] });
+    } else {
+      nodes = [];
+      await walk(figma.root, async (node) => {
+        if (node.type === "COMPONENT_SET" || node.type === "COMPONENT") nodes.push(node);
+      });
+    }
+    const components = [];
+    for (const node of nodes) {
+      if (node.type === "COMPONENT" && ((_a = node.parent) == null ? void 0 : _a.type) === "COMPONENT_SET") continue;
+      components.push(await summarizeComponent(node));
+    }
+    return { components };
   }
   async function getAnnotations(params) {
-    const root = params.nodeId ? await requireNode(String(params.nodeId)) : figma.currentPage;
+    const root = await getSearchRoot(params);
     const annotations = [];
     await walk(root, async (node) => {
       const anyNode = node;
@@ -1308,7 +2100,12 @@
     return [];
   }
   async function getSearchRoot(params) {
-    return typeof params.nodeId === "string" && params.nodeId ? await requireNode(params.nodeId) : figma.currentPage;
+    if (typeof params.nodeId === "string" && params.nodeId) return requireNode(params.nodeId);
+    if (params.scope === "document") {
+      await loadAllPagesForTraversal();
+      return figma.root;
+    }
+    return figma.currentPage;
   }
   async function getParentNode(parentId) {
     if (!parentId) return figma.currentPage;
@@ -1507,76 +2304,6 @@
       return fallback;
     }
   }
-  async function serializeNode(node, depth, detail) {
-    const anyNode = node;
-    const out = { id: node.id, name: node.name, type: node.type };
-    const bounds = getBounds(node);
-    if (bounds) out.bounds = bounds;
-    if ("visible" in anyNode) out.visible = anyNode.visible;
-    if ("locked" in anyNode) out.locked = anyNode.locked;
-    if (detail !== "minimal") {
-      out.pluginData = typeof anyNode.getPluginData === "function" ? {
-        screenKey: anyNode.getPluginData("screenKey") || void 0,
-        route: anyNode.getPluginData("route") || void 0,
-        screenType: anyNode.getPluginData("screenType") || void 0
-      } : {};
-      out.styles = await serializeStyles(anyNode, detail);
-    }
-    if (node.type === "TEXT") {
-      const text = node;
-      out.characters = text.characters;
-      if (detail === "full") {
-        out.text = {
-          fontName: isMixed(text.fontName) ? "mixed" : text.fontName,
-          fontSize: isMixed(text.fontSize) ? "mixed" : text.fontSize,
-          lineHeight: isMixed(text.lineHeight) ? "mixed" : text.lineHeight,
-          letterSpacing: isMixed(text.letterSpacing) ? "mixed" : text.letterSpacing,
-          textAlignHorizontal: isMixed(text.textAlignHorizontal) ? "mixed" : text.textAlignHorizontal
-        };
-      }
-    }
-    if (depth > 0 && "children" in anyNode) {
-      out.children = await Promise.all(anyNode.children.map((child) => serializeNode(child, depth - 1, detail)));
-    }
-    return out;
-  }
-  async function serializeStyles(node, detail) {
-    const styles = {};
-    if ("fills" in node && !isMixed(node.fills)) styles.fills = serializePaints(node.fills);
-    if ("strokes" in node && !isMixed(node.strokes)) styles.strokes = serializePaints(node.strokes);
-    if ("opacity" in node && node.opacity !== 1) styles.opacity = node.opacity;
-    if ("cornerRadius" in node && node.cornerRadius !== 0 && !isMixed(node.cornerRadius)) styles.cornerRadius = node.cornerRadius;
-    if ("effects" in node && Array.isArray(node.effects) && node.effects.length > 0) styles.effects = node.effects;
-    if (detail === "full" && "layoutMode" in node) {
-      styles.autoLayout = {
-        layoutMode: node.layoutMode,
-        paddingTop: node.paddingTop,
-        paddingRight: node.paddingRight,
-        paddingBottom: node.paddingBottom,
-        paddingLeft: node.paddingLeft,
-        itemSpacing: node.itemSpacing,
-        primaryAxisAlignItems: node.primaryAxisAlignItems,
-        counterAxisAlignItems: node.counterAxisAlignItems
-      };
-    }
-    return styles;
-  }
-  function serializePaints(paints) {
-    return paints.map((paint) => {
-      var _a;
-      if (paint.type !== "SOLID") return { type: paint.type };
-      const solid = paint;
-      const opacity = (_a = solid.opacity) != null ? _a : 1;
-      return opacity === 1 ? toHex(solid.color) : `${toHex(solid.color)}${Math.round(opacity * 255).toString(16).padStart(2, "0")}`;
-    });
-  }
-  function getBounds(node) {
-    const anyNode = node;
-    if ("x" in anyNode && "y" in anyNode && "width" in anyNode && "height" in anyNode) {
-      return { x: round(anyNode.x), y: round(anyNode.y), width: round(anyNode.width), height: round(anyNode.height) };
-    }
-    return void 0;
-  }
   function serializeStyle(style) {
     return {
       id: style.id,
@@ -1610,9 +2337,6 @@
       variableCollectionId: variable.variableCollectionId,
       valuesByMode: variable.valuesByMode
     };
-  }
-  function serializeComponent(component) {
-    return { id: component.id, key: component.key, name: component.name, description: component.description || void 0, bounds: getBounds(component) };
   }
   async function getLocalStyles(kind) {
     const asyncName = `getLocal${kind}StylesAsync`;
@@ -1701,8 +2425,8 @@
   }
   function findPage(params) {
     const pageId = String(params.pageId || "");
-    const pageName = String(params.pageName || params.name || "");
-    const page = figma.root.children.find((candidate) => candidate.id === pageId || !!pageName && candidate.name === pageName);
+    const pageName2 = String(params.pageName || params.name || "");
+    const page = figma.root.children.find((candidate) => candidate.id === pageId || !!pageName2 && candidate.name === pageName2);
     if (!page) throw new Error("Page not found.");
     return page;
   }
@@ -1760,15 +2484,6 @@
   function clamp(value, min, max) {
     if (Number.isNaN(value)) return min;
     return Math.max(min, Math.min(max, value));
-  }
-  function round(value) {
-    return Math.round(value * 100) / 100;
-  }
-  function isMixed(value) {
-    return typeof value === "symbol";
-  }
-  function toHex(color) {
-    return `#${[color.r, color.g, color.b].map((channel) => Math.round(channel * 255).toString(16).padStart(2, "0")).join("")}`;
   }
   function numberOrUndefined(value) {
     return value == null ? void 0 : Number(value);
