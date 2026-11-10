@@ -14,13 +14,13 @@ Branch: `full-read-fields` (`v0.1.2` tag'inden açıldı). **Kabul tablosunun 19
 | `plugin/src/serialize.ts` (yeni) | Bütün okuma tarafı serileştirme: node, stil, paint, efekt, metin, bileşen, değişken/stil adı çözümleme, istek boyu önbellek, `refs` tablosu, bileşen özeti. Import sırasında `figma`'ya dokunmuyor; testler sahte `figma` ile yüklüyor. |
 | `plugin/src/code.ts` | Eski `serializeNode` / `serializeStyles` / `serializePaints` / `serializeComponent` kaldırıldı, `serialize.ts`'ten import ediliyor. Okuma komutları her istek için tek bir önbellek bağlamı (`createContext`) kullanıyor. Değişen fonksiyonlar: `getLocalComponents`, `getSearchRoot` (+`scope`), `getDesignContext` (`nodeIds`), `scanTextNodes` (`textStyle`, `fills`), `getVariableDefs` (`nodeId`), `getFonts` ve `getAnnotations` (`scope`). Yazma komutlarına dokunulmadı. |
 | `server/src/index.ts` | Sadece okuma araçlarının şeması ve açıklamaları: `scope` (`search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_fonts`, `get_annotations`), `get_variable_defs`'e `nodeId`. Uzun sürebilecek araçlarda timeout 60 sn. Yazma araçları ve deny listesi aynı. |
-| `plugin/test/serialize.test.ts` (yeni) | 31 birim testi (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
+| `plugin/test/serialize.test.ts` (yeni) | 36 birim testi (31 serializer + 5 export) (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
 | `package.json` | `npm test` script'i: `node --import tsx --test`. Yeni paket eklenmedi. |
 | `plugin/dist/code.js` | Yeniden build (manifest bu dosyayı yüklüyor). |
 
 ## Test ve build sonuçları
 
-- `npm test`: **31/31 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
+- `npm test`: **36/36 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
 - `npm run build`: hatasız (`plugin/dist/code.js` 106.7 kb, es2017).
 - `npm run typecheck`: hatasız. Not: bu script sadece sunucuyu kontrol ediyor. Eklenti kodu (`plugin/src`) projede hiç tip kontrolünden geçmiyor (`@figma/plugin-typings` yok). Bu durum zaten böyleydi, değiştirmedim.
 - Ek smoke test: derlenmiş `plugin/dist/code.js` bir VM'de sahte `figma` ile çalıştırıldı ve gerçek bridge komutları gönderildi. 10/10 geçti: `get_local_components` set + varyant gruplaması, `search_design_system("Selection Item")`, `search_nodes` varsayılan kapsam ve `scope: document`, `scan_text_nodes` textStyle/fills, `get_node` refs, varyantta atan getter, `get_design_context nodeIds`, `get_variable_defs nodeId`.
@@ -143,6 +143,26 @@ Ek canlı kontroller (yeni sunucu parametreleri, köprü üzerinden):
 ## Canlı denemeden sonra yapılan düzeltme
 
 Kütüphanedeki `Spacing` koleksiyonunda değişken adları sadece sayı (`2`, `3`, `6`, `8` ...). `vars.paddingTop: "8"` padding 32 iken değer gibi okunuyordu. Artık sadece rakamdan oluşan adlar koleksiyon adıyla yazılıyor: `vars.paddingTop: "Spacing/8"`. `refs`'te gerçek ad `name: "8"` olarak duruyor. Diğer adlar değişmedi (`Layer/layer1`, `rounded-lg` ...). Birim testi eklendi (28/28). **Bu düzeltme canlıda henüz görülmedi:** Figma'da eklentiyi kapatıp yeniden çalıştırmak gerekiyor (yeniden import gerekmez).
+
+## Çoklu SVG dışa aktarma takılması (`figma_get_screenshot`)
+
+**Sorun:** Birden fazla ikonu tek çağrıda SVG olarak istemek bağlantıyı koparıyor gibi görünüyordu. Köprü üzerinden ölçüldü (sadece okuma):
+
+- Tek ikon SVG: 1–2 ms. Beş ayrı istek aynı anda: 8 ms. Üç ikon PNG, tek çağrıda: ~20 ms.
+- **Üç ikon SVG, tek çağrıda: her seferinde ~3 sn.** Başka denemelerde 16 sn sürdü ya da 2 dakikada hiç cevap gelmedi (köprü zaman aşımı → "bağlantı koptu" görüntüsü). Eklenti bu sırada canlıydı; diğer komutlara cevap veriyordu.
+
+**Neden:** Eklenti ikonları sırayla dışa aktarıyordu (`for` içinde `await exportAsync`). Figma her sonraki SVG'yi bir sonraki ekran karesine bırakıyor gibi davranıyor. Figma penceresi arka plandayken bu saniyeler sürüyor; küçültülmüş ya da görünmezken hiç gelmeyebiliyor.
+
+**Düzeltme** (`plugin/src/export.ts`, `getScreenshot` bunu kullanıyor):
+
+- Bütün dışa aktarmalar aynı anda başlatılıyor (`Promise.all`; çok büyük seçimlerde 25'lik dalgalar halinde).
+- Bir node hata verirse istek düşmüyor; o node için `{ nodeId, nodeName, format, error }` dönüyor, diğerleri `base64` ile geliyor.
+- Sunucu: `figma_save_screenshots` ve `figma_export_frames_to_pdf`, `error` dönen node'u dosyaya yazmaya çalışmıyor; hatayı sonuca yazıyor.
+- Çıktı biçimi aynı (`exports[]`, sıra korunuyor).
+
+**Testler:** `plugin/test/export.test.ts`, 5 test. Sahte Figma, bütün dışa aktarmalar başlamadan hiçbirini bitirmiyor. Yeni kod bu testi geçiyor, eski sıralı döngü aynı testte takılıyor (kontrol testi). Toplam 36/36.
+
+**Canlı kontrol:** Eklenti yeniden çalıştırıldıktan sonra yapılacak (3, 5, 20 ikon tek çağrıda).
 
 ## Tasarım dosyasında görülenler (kod dışı)
 

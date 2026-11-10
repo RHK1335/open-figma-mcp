@@ -762,6 +762,31 @@
     return typeof value === "number" ? value : fallback;
   }
 
+  // plugin/src/export.ts
+  var WAVE_SIZE = 25;
+  async function exportNodes(nodes, format, scale, encode) {
+    const settings = {
+      format,
+      constraint: format === "SVG" || format === "PDF" ? void 0 : { type: "SCALE", value: scale }
+    };
+    const exportOne = async (node) => {
+      const entry = { nodeId: node.id, nodeName: node.name, format };
+      if (typeof node.width === "number") entry.width = Math.round(node.width * 100) / 100;
+      if (typeof node.height === "number") entry.height = Math.round(node.height * 100) / 100;
+      try {
+        entry.base64 = encode(await node.exportAsync(settings));
+      } catch (error) {
+        entry.error = error instanceof Error ? error.message : String(error);
+      }
+      return entry;
+    };
+    const results = [];
+    for (let index = 0; index < nodes.length; index += WAVE_SIZE) {
+      results.push(...await Promise.all(nodes.slice(index, index + WAVE_SIZE).map(exportOne)));
+    }
+    return results;
+  }
+
   // plugin/src/code.ts
   figma.showUI(__html__, { width: 280, height: 156 });
   figma.ui.onmessage = async (message) => {
@@ -1964,22 +1989,7 @@
     const nodes = nodeIds.length > 0 ? await requireSceneNodes(nodeIds) : [figma.currentPage.selection[0] || figma.currentPage];
     const format = String(params.format || "PNG").toUpperCase();
     const scale = Number(params.scale || 1);
-    const exports = [];
-    for (const node of nodes) {
-      const bytes = await node.exportAsync({
-        format,
-        constraint: format === "SVG" || format === "PDF" ? void 0 : { type: "SCALE", value: scale }
-      });
-      exports.push({
-        nodeId: node.id,
-        nodeName: node.name,
-        format,
-        width: "width" in node ? round(node.width) : void 0,
-        height: "height" in node ? round(node.height) : void 0,
-        base64: bytesToBase64(bytes)
-      });
-    }
-    return { exports };
+    return { exports: await exportNodes(nodes, format, scale, bytesToBase64) };
   }
   async function exportFramesToPdf(params) {
     return getScreenshot(__spreadProps(__spreadValues({}, params), { format: "PDF" }));

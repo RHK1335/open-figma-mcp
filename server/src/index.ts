@@ -332,7 +332,8 @@ type ExportResponse = {
     nodeId: string;
     nodeName?: string;
     format?: string;
-    base64: string;
+    base64?: string;
+    error?: string;
     width?: number;
     height?: number;
   }>;
@@ -357,8 +358,8 @@ async function saveScreenshots(args: Record<string, unknown>) {
     }, "none");
     const response = await bridge.request("get_screenshot", params, 120000) as ExportResponse;
     const exportItem = response.exports?.[0];
-    if (!exportItem) {
-      results.push({ index, nodeId: item.nodeId, outputPath, success: false, error: "No export returned" });
+    if (!exportItem || !exportItem.base64) {
+      results.push({ index, nodeId: item.nodeId, outputPath, success: false, error: exportItem?.error || "No export returned" });
       continue;
     }
     const written = await writeBase64File(exportItem.base64, outputPath);
@@ -370,8 +371,8 @@ async function saveScreenshots(args: Record<string, unknown>) {
 }
 
 async function writeExports(result: ExportResponse, outputPath: string, extension: string) {
-  const exports = result.exports || [];
-  if (exports.length === 0) throw new Error("No exports returned.");
+  const exports = (result.exports || []).filter((item): item is typeof item & { base64: string } => typeof item.base64 === "string");
+  if (exports.length === 0) throw new Error((result.exports || []).find((item) => item.error)?.error || "No exports returned.");
   if (exports.length === 1) {
     const written = await writeBase64File(exports[0].base64, ensureExtension(outputPath, extension));
     return { ...result, written: [written] };

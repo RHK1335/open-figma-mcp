@@ -11,6 +11,7 @@ import {
   serializeTree,
   summarizeComponent
 } from "./serialize";
+import { exportNodes } from "./export";
 
 figma.showUI(__html__, { width: 280, height: 156 });
 
@@ -1318,22 +1319,7 @@ async function getScreenshot(params: Record<string, unknown>) {
   const nodes = nodeIds.length > 0 ? await requireSceneNodes(nodeIds) : [figma.currentPage.selection[0] || figma.currentPage];
   const format = String(params.format || "PNG").toUpperCase() as "PNG" | "JPG" | "SVG" | "PDF";
   const scale = Number(params.scale || 1);
-  const exports = [];
-  for (const node of nodes) {
-    const bytes = await (node as AnyNode).exportAsync({
-      format,
-      constraint: format === "SVG" || format === "PDF" ? undefined : { type: "SCALE", value: scale }
-    });
-    exports.push({
-      nodeId: node.id,
-      nodeName: node.name,
-      format,
-      width: "width" in node ? round((node as AnyNode).width) : undefined,
-      height: "height" in node ? round((node as AnyNode).height) : undefined,
-      base64: bytesToBase64(bytes)
-    });
-  }
-  return { exports };
+  return { exports: await exportNodes(nodes, format, scale, bytesToBase64) };
 }
 
 async function exportFramesToPdf(params: Record<string, unknown>) {
