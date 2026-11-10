@@ -103,7 +103,7 @@ Değer sadece kesin olduğunda yazılıyor:
 - `textAutoResize: HEIGHT`: metin kaydırılabilir. 1.0–1.5 × fontSize aralığında tam piksel veren **tek bir** satır sayısı varsa yazılıyor; birden fazla olasılık varsa yazılmıyor.
 - Yazılmadığı durumlar: sabit (`NONE`) ya da kısaltılmış (`TRUNCATE`) kutular, karışık font/boyut, `leadingTrim`, `paragraphSpacing`.
 
-Bütün dosyada deneme (gerçek veriye aynı kural uygulandı): **518 metnin 513'ünde değer bulundu; aynı font/boyut hiçbir yerde iki farklı değer vermedi** (ör. Elza Semibold 20px: 102 metinde de 24). Bulunamayan 5 metnin hepsi sabit yükseklikli (`NONE`) kutu. Birim testleri: 3 yeni test (31/31).
+Bütün dosyada deneme (gerçek veriye aynı kural uygulandı): **518 metnin 513'ünde değer bulundu; aynı font/boyut hiçbir yerde iki farklı değer vermedi** (ör. Elza Semibold 20px: 102 metinde de 24). Bulunamayan 5 metnin hepsi sabit yükseklikli (`NONE`) kutu. Birim testleri: 3 yeni test. **Canlıda çalıştı:** `2199:1894` → `lineHeight: { unit: "AUTO" }`, `lineHeightPx: 19`.
 
 Ölçülen değerler: Elza 16 → 19, 18 → 22, 20 → 24, 24 → 29, 32 → 38, 36 → 43, 40 → 48, 48 → 58, 60 → 72, 64 → 77, 128 → 154; Inter 16 → 19, 18 → 22, 20 → 24, 24 → 29, 32 → 39, 48 → 58, 64 → 77, 96 → 116; Roboto Mono 16 → 21.
 
@@ -142,7 +142,7 @@ Ek canlı kontroller (yeni sunucu parametreleri, köprü üzerinden):
 
 ## Canlı denemeden sonra yapılan düzeltme
 
-Kütüphanedeki `Spacing` koleksiyonunda değişken adları sadece sayı (`2`, `3`, `6`, `8` ...). `vars.paddingTop: "8"` padding 32 iken değer gibi okunuyordu. Artık sadece rakamdan oluşan adlar koleksiyon adıyla yazılıyor: `vars.paddingTop: "Spacing/8"`. `refs`'te gerçek ad `name: "8"` olarak duruyor. Diğer adlar değişmedi (`Layer/layer1`, `rounded-lg` ...). Birim testi eklendi (28/28). **Bu düzeltme canlıda henüz görülmedi:** Figma'da eklentiyi kapatıp yeniden çalıştırmak gerekiyor (yeniden import gerekmez).
+Kütüphanedeki `Spacing` koleksiyonunda değişken adları sadece sayı (`2`, `3`, `6`, `8` ...). `vars.paddingTop: "8"` padding 32 iken değer gibi okunuyordu. Artık sadece rakamdan oluşan adlar koleksiyon adıyla yazılıyor: `vars.paddingTop: "Spacing/8"`. `refs`'te gerçek ad `name: "8"` olarak duruyor. Diğer adlar değişmedi (`Layer/layer1`, `rounded-lg` ...). Birim testi eklendi (28/28). **Canlıda çalıştı:** `2163:1004` → `vars.paddingTop: "Spacing/8"`, `itemSpacing: "Spacing/6"`, `refs`: `{ name: "8", collection: "Spacing", type: "FLOAT", remote: true }`.
 
 ## Çoklu SVG dışa aktarma takılması (`figma_get_screenshot`)
 
@@ -162,7 +162,7 @@ Kütüphanedeki `Spacing` koleksiyonunda değişken adları sadece sayı (`2`, `
 
 **Testler:** `plugin/test/export.test.ts`, 5 test. Sahte Figma, bütün dışa aktarmalar başlamadan hiçbirini bitirmiyor. Yeni kod bu testi geçiyor, eski sıralı döngü aynı testte takılıyor (kontrol testi). Toplam 36/36.
 
-**Canlı kontrol:** Eklenti yeniden çalıştırıldıktan sonra yapılacak (3, 5, 20 ikon tek çağrıda).
+**Canlı kontrol (eklenti yeniden çalıştırıldıktan sonra): çalıştı.** Tek çağrıda 3 ikon 16 ms, 5 ikon 4 ms, 20 ikon 23 ms, dosyadaki 28 farklı ikonun hepsi 31 ms; hepsi geçerli SVG, hata yok. Önce 3 ikon ~3 sn sürüyor ya da hiç gelmiyordu.
 
 ## Tasarım dosyasında görülenler (kod dışı)
 
