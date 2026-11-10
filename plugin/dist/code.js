@@ -325,6 +325,8 @@
     if (typeof maxLines === "number") text.maxLines = maxLines;
     const leadingTrim = safe(() => t.leadingTrim);
     if (typeof leadingTrim === "string" && leadingTrim !== "NONE") text.leadingTrim = leadingTrim;
+    const autoLineHeight = measureAutoLineHeight(t, text);
+    if (autoLineHeight !== void 0) text.lineHeightPx = autoLineHeight;
     const textStyleId = safe(() => t.textStyleId);
     if (isMixed(textStyleId)) {
       mixed.push("textStyleId");
@@ -342,6 +344,27 @@
       }
     }
     return text;
+  }
+  function measureAutoLineHeight(t, text) {
+    const lineHeight = text.lineHeight;
+    const fontSize = text.fontSize;
+    if ((lineHeight == null ? void 0 : lineHeight.unit) !== "AUTO" || typeof fontSize !== "number" || fontSize <= 0) return void 0;
+    if (text.fontName === "mixed" || text.leadingTrim !== void 0 || text.paragraphSpacing !== void 0) return void 0;
+    const height = safe(() => t.height);
+    const characters = safe(() => t.characters);
+    if (typeof height !== "number" || height <= 0 || typeof characters !== "string") return void 0;
+    const explicitLines = characters.split(/\n|\u2028/).length;
+    const plausible = (perLine) => perLine >= fontSize && perLine <= fontSize * 1.5 && Math.abs(perLine - Math.round(perLine)) <= 0.01;
+    if (text.textAutoResize === "WIDTH_AND_HEIGHT") {
+      const perLine = height / explicitLines;
+      return plausible(perLine) ? Math.round(perLine) : void 0;
+    }
+    if (text.textAutoResize !== "HEIGHT") return void 0;
+    const candidates = [];
+    for (let lines = explicitLines; lines <= Math.floor(height / fontSize); lines += 1) {
+      if (plausible(height / lines)) candidates.push(Math.round(height / lines));
+    }
+    return candidates.length === 1 ? candidates[0] : void 0;
   }
   async function serializeTextSegment(segment, fields, ctx, usage) {
     const out = { start: segment.start, end: segment.end, characters: segment.characters };

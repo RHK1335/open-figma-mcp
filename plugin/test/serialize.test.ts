@@ -537,6 +537,30 @@ describe("text segments", () => {
   });
 });
 
+describe("AUTO line height in pixels", () => {
+  const autoText = (props: Fake) => node("TEXT", "1:1", "T", textProps({ fontName: { family: "Elza", style: "Medium" }, fontSize: 16, ...props }));
+  const measure = async (props: Fake) => ((await serializeTree(autoText(props), 0, createContext("compact"))) as any).text.lineHeightPx;
+
+  it("measures a width-and-height box from its explicit lines", async () => {
+    assert.equal(await measure({ characters: "Cart Total", height: 19, textAutoResize: "WIDTH_AND_HEIGHT" }), 19);
+    assert.equal(await measure({ characters: "a\nb\nc\nd", height: 76, textAutoResize: "WIDTH_AND_HEIGHT" }), 19);
+  });
+
+  it("measures a height-auto box when exactly one line count fits", async () => {
+    assert.equal(await measure({ characters: "Cart Total", height: 19, textAutoResize: "HEIGHT" }), 19);
+    assert.equal(await measure({ characters: "long wrapped paragraph", height: 57, textAutoResize: "HEIGHT" }), 19);
+  });
+
+  it("writes nothing when the value is ambiguous or not measurable", async () => {
+    // 150px at 20px: 5 × 30 and 6 × 25 both fit.
+    assert.equal(await measure({ characters: "x", fontSize: 20, height: 150, textAutoResize: "HEIGHT" }), undefined);
+    assert.equal(await measure({ characters: "x", height: 40, textAutoResize: "NONE" }), undefined);
+    assert.equal(await measure({ characters: "x", height: 19.2, textAutoResize: "WIDTH_AND_HEIGHT" }), undefined);
+    assert.equal(await measure({ characters: "x", height: 19, textAutoResize: "WIDTH_AND_HEIGHT", leadingTrim: "CAP_HEIGHT" }), undefined);
+    assert.equal(await measure({ characters: "x", height: 19, textAutoResize: "WIDTH_AND_HEIGHT", lineHeight: { unit: "PIXELS", value: 24 } }), undefined);
+  });
+});
+
 describe("paints, masks, corners, effects", () => {
   it("marks hidden paints and keeps visible SOLID paints as hex strings", () => {
     const paints = serializePaints([solid("#ff0000"), solid("#00ff00", { visible: false }), solid("#0000ff", { opacity: 0.5, blendMode: "MULTIPLY" })]);

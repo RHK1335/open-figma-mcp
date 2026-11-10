@@ -398,6 +398,9 @@ async function serializeText(t: AnyNode, ctx: SerializeContext, usage: Usage) {
   const leadingTrim = safe(() => t.leadingTrim);
   if (typeof leadingTrim === "string" && leadingTrim !== "NONE") text.leadingTrim = leadingTrim;
 
+  const autoLineHeight = measureAutoLineHeight(t, text);
+  if (autoLineHeight !== undefined) text.lineHeightPx = autoLineHeight;
+
   const textStyleId = safe(() => t.textStyleId);
   if (isMixed(textStyleId)) {
     mixed.push("textStyleId");
@@ -416,6 +419,43 @@ async function serializeText(t: AnyNode, ctx: SerializeContext, usage: Usage) {
     }
   }
   return text;
+}
+
+/**
+ * Pixel line height for `lineHeight: AUTO`, which the Plugin API does not expose.
+ *
+ * Figma lays out AUTO lines at a whole-pixel height per line (Elza 16px → 19, not the
+ * font-metric 19.2 the REST API reports), so an auto-sized box is exactly lines × that value.
+ * Measured only when unambiguous:
+ * - WIDTH_AND_HEIGHT: no wrapping, so the line count is the number of explicit line breaks.
+ * - HEIGHT: wrapping is possible; accepted only if exactly one line count gives a whole-pixel
+ *   height within 1.0–1.5 × fontSize.
+ * Fixed or truncated boxes, mixed sizes, leading trim and paragraph spacing are skipped.
+ */
+function measureAutoLineHeight(t: AnyNode, text: Record<string, unknown>) {
+  const lineHeight = text.lineHeight as { unit?: string } | undefined;
+  const fontSize = text.fontSize;
+  if (lineHeight?.unit !== "AUTO" || typeof fontSize !== "number" || fontSize <= 0) return undefined;
+  // Mixed fonts on one line can change the line box; leading trim / paragraph spacing change the total.
+  if (text.fontName === "mixed" || text.leadingTrim !== undefined || text.paragraphSpacing !== undefined) return undefined;
+  const height = safe(() => t.height);
+  const characters = safe(() => t.characters);
+  if (typeof height !== "number" || height <= 0 || typeof characters !== "string") return undefined;
+  const explicitLines = characters.split(/\n|\u2028/).length;
+  const plausible = (perLine: number) =>
+    perLine >= fontSize && perLine <= fontSize * 1.5 && Math.abs(perLine - Math.round(perLine)) <= 0.01;
+
+  if (text.textAutoResize === "WIDTH_AND_HEIGHT") {
+    const perLine = height / explicitLines;
+    return plausible(perLine) ? Math.round(perLine) : undefined;
+  }
+  if (text.textAutoResize !== "HEIGHT") return undefined;
+
+  const candidates: number[] = [];
+  for (let lines = explicitLines; lines <= Math.floor(height / fontSize); lines += 1) {
+    if (plausible(height / lines)) candidates.push(Math.round(height / lines));
+  }
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 async function serializeTextSegment(segment: any, fields: string[], ctx: SerializeContext, usage: Usage) {

@@ -14,13 +14,13 @@ Branch: `full-read-fields` (`v0.1.2` tag'inden açıldı). **Kabul tablosunun 19
 | `plugin/src/serialize.ts` (yeni) | Bütün okuma tarafı serileştirme: node, stil, paint, efekt, metin, bileşen, değişken/stil adı çözümleme, istek boyu önbellek, `refs` tablosu, bileşen özeti. Import sırasında `figma`'ya dokunmuyor; testler sahte `figma` ile yüklüyor. |
 | `plugin/src/code.ts` | Eski `serializeNode` / `serializeStyles` / `serializePaints` / `serializeComponent` kaldırıldı, `serialize.ts`'ten import ediliyor. Okuma komutları her istek için tek bir önbellek bağlamı (`createContext`) kullanıyor. Değişen fonksiyonlar: `getLocalComponents`, `getSearchRoot` (+`scope`), `getDesignContext` (`nodeIds`), `scanTextNodes` (`textStyle`, `fills`), `getVariableDefs` (`nodeId`), `getFonts` ve `getAnnotations` (`scope`). Yazma komutlarına dokunulmadı. |
 | `server/src/index.ts` | Sadece okuma araçlarının şeması ve açıklamaları: `scope` (`search_nodes`, `scan_text_nodes`, `scan_nodes_by_types`, `get_fonts`, `get_annotations`), `get_variable_defs`'e `nodeId`. Uzun sürebilecek araçlarda timeout 60 sn. Yazma araçları ve deny listesi aynı. |
-| `plugin/test/serialize.test.ts` (yeni) | 28 birim testi (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
+| `plugin/test/serialize.test.ts` (yeni) | 31 birim testi (sahte node'lar, kabul tablosundaki node'lar örnek alındı). |
 | `package.json` | `npm test` script'i: `node --import tsx --test`. Yeni paket eklenmedi. |
 | `plugin/dist/code.js` | Yeniden build (manifest bu dosyayı yüklüyor). |
 
 ## Test ve build sonuçları
 
-- `npm test`: **28/28 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
+- `npm test`: **31/31 geçti** (7 grup: kenarlık, yerleşim, bileşen, değişken/stil, metin parçaları, paint/maske/köşe/efekt, çıktı temizliği).
 - `npm run build`: hatasız (`plugin/dist/code.js` 106.7 kb, es2017).
 - `npm run typecheck`: hatasız. Not: bu script sadece sunucuyu kontrol ediyor. Eklenti kodu (`plugin/src`) projede hiç tip kontrolünden geçmiyor (`@figma/plugin-typings` yok). Bu durum zaten böyleydi, değiştirmedim.
 - Ek smoke test: derlenmiş `plugin/dist/code.js` bir VM'de sahte `figma` ile çalıştırıldı ve gerçek bridge komutları gönderildi. 10/10 geçti: `get_local_components` set + varyant gruplaması, `search_design_system("Selection Item")`, `search_nodes` varsayılan kapsam ve `scope: document`, `scan_text_nodes` textStyle/fills, `get_node` refs, varyantta atan getter, `get_design_context nodeIds`, `get_variable_defs nodeId`.
@@ -88,9 +88,24 @@ Yapı, serializer birim testi fixture'ı üzerinde çalıştırılarak üretildi
 
 ## Plugin API'sinin vermediği bilgiler
 
-- **`lineHeight: AUTO` iken piksel değeri:** Plugin API'sinde `lineHeightPx` karşılığı yok. `{ unit: "AUTO" }` olarak kalıyor, değer uydurulmadı.
+- **`lineHeight: AUTO` iken piksel değeri:** Plugin API'sinde `lineHeightPx` yok ve fontun ölçüleri de alınamıyor. Bu yüzden değer, kutunun yüksekliği ölçülerek bulunuyor: `text.lineHeightPx` (ayrıntısı aşağıda, "AUTO satır yüksekliği" bölümünde).
 - **`figma.getLocalComponentsAsync` / `figma.getLocalComponents`:** Plugin API'sinde böyle fonksiyonlar yok. Eski kod bu yüzden hep `[]` dönüyordu (canlıda da `[]` geldi). Yerine `findAllWithCriteria` kullanılıyor.
 - Gradient açısı doğrudan verilmiyor. `handles` normalize koordinatta; dikdörtgen olmayan node'da CSS açısına çevirirken en-boy oranı hesaba katılmalı.
+
+
+## AUTO satır yüksekliği (`text.lineHeightPx`)
+
+Dosyadaki 518 AUTO metin incelendi. **Figma her satırı tam piksele yuvarlayarak çiziyor:** Elza 16px → 19 (REST'in 19.2'si değil; 4 satırlık kutu 76 = 4 × 19), Inter 32px → 39, Elza 32px → 38. Otomatik boyutlu bir metin kutusu tam olarak "satır sayısı × bu değer" yüksekliğinde. Bu yüzden ölçülen değer Figma'nın gerçekte çizdiği satır yüksekliği; CSS'te `line-height: 19px` tasarımla birebir aynı yüksekliği verir (REST'in 19.2'si satır başına 0.2px fark yaratırdı).
+
+Değer sadece kesin olduğunda yazılıyor:
+
+- `textAutoResize: WIDTH_AND_HEIGHT`: metin kaydırılmıyor, satır sayısı = satır sonu sayısı + 1.
+- `textAutoResize: HEIGHT`: metin kaydırılabilir. 1.0–1.5 × fontSize aralığında tam piksel veren **tek bir** satır sayısı varsa yazılıyor; birden fazla olasılık varsa yazılmıyor.
+- Yazılmadığı durumlar: sabit (`NONE`) ya da kısaltılmış (`TRUNCATE`) kutular, karışık font/boyut, `leadingTrim`, `paragraphSpacing`.
+
+Bütün dosyada deneme (gerçek veriye aynı kural uygulandı): **518 metnin 513'ünde değer bulundu; aynı font/boyut hiçbir yerde iki farklı değer vermedi** (ör. Elza Semibold 20px: 102 metinde de 24). Bulunamayan 5 metnin hepsi sabit yükseklikli (`NONE`) kutu. Birim testleri: 3 yeni test (31/31).
+
+Ölçülen değerler: Elza 16 → 19, 18 → 22, 20 → 24, 24 → 29, 32 → 38, 36 → 43, 40 → 48, 48 → 58, 60 → 72, 64 → 77, 128 → 154; Inter 16 → 19, 18 → 22, 20 → 24, 24 → 29, 32 → 39, 48 → 58, 64 → 77, 96 → 116; Roboto Mono 16 → 21.
 
 ## Kabul tablosu (canlı, 10.11.2026)
 
