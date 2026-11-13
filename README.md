@@ -1,5 +1,10 @@
 # open-figma-mcp
 
+> **Fork notice:** This repository is a fork of [Hemil4/open-figma-mcp](https://github.com/Hemil4/open-figma-mcp) by Hemil Patel, maintained by [RHK1335](https://github.com/RHK1335).
+> It adds fuller read output (per-side strokes, Fixed/Hug/Fill sizing, component properties and variants, bound variable and style names, full text details, masks, per-corner radii), file-wide component search, and parallel multi-node SVG export.
+> The `open-figma-mcp` package on npm is the original release; to use this fork, clone it and run `npm install && npm run build`.
+> Licensed under MIT, like the original.
+
 Open-source Figma MCP server with full read/write access via a local plugin bridge — no REST API, no rate limits. Works with Claude, Cursor, Codex, GitHub Copilot, and any MCP-compatible AI tool.
 
 <p>
@@ -364,4 +369,4 @@ Issues and PRs welcome. See [`CLAUDE.md`](CLAUDE.md) for the architecture map an
 
 ## License
 
-[MIT](LICENSE) © Hemil Patel
+[MIT](LICENSE) © Hemil Patel (original project) · © [RHK1335](https://github.com/RHK1335) (fork changes)

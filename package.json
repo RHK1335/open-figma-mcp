@@ -4,13 +4,16 @@
   "description": "Open-source Figma MCP server with full read/write access via a local plugin bridge — no Figma REST API, no rate limits.",
   "license": "MIT",
   "author": "Hemil Patel",
+  "contributors": [
+    "RHK1335 (https://github.com/RHK1335)"
+  ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Hemil4/open-figma-mcp.git"
+    "url": "https://github.com/RHK1335/open-figma-mcp.git"
   },
-  "homepage": "https://github.com/Hemil4/open-figma-mcp#readme",
+  "homepage": "https://github.com/RHK1335/open-figma-mcp#readme",
   "bugs": {
-    "url": "https://github.com/Hemil4/open-figma-mcp/issues"
+    "url": "https://github.com/RHK1335/open-figma-mcp/issues"
   },
   "keywords": [
     "figma",
