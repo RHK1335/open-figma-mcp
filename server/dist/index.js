@@ -25060,9 +25060,14 @@ var FigmaBridge = class _FigmaBridge {
 
 // server/src/bridge-client.ts
 var BridgeClient = class {
-  constructor(port2, host = "127.0.0.1") {
+  /**
+   * @param onOwnerLost Called when the connection to the owner closes. If it resolves
+   * true, this process became the owner and the client stops retrying.
+   */
+  constructor(port2, host = "127.0.0.1", onOwnerLost) {
     this.port = port2;
     this.host = host;
+    this.onOwnerLost = onOwnerLost;
     this.connectionPromise = new Promise((resolve, reject) => {
       this.connectResolve = resolve;
       this.connectReject = reject;
@@ -25124,6 +25129,7 @@ var BridgeClient = class {
       this.reconnectTimer = null;
     }
     this.rejectAllPending("Bridge client closed.");
+    this.connectReject(new Error("Bridge client closed."));
     try {
       this.socket?.close(1e3, "client closed");
     } catch {
@@ -25157,8 +25163,18 @@ var BridgeClient = class {
       this.pluginAlive = false;
       this.rejectAllPending("Bridge owner connection closed.");
       if (this.disposed) return;
-      console.error("[open-figma-mcp] peer disconnected from bridge owner; retrying in 1500ms");
-      this.reconnectTimer = setTimeout(() => this.connect(), 1500);
+      const retry = () => {
+        if (this.disposed) return;
+        console.error("[open-figma-mcp] peer disconnected from bridge owner; retrying in 1500ms");
+        this.reconnectTimer = setTimeout(() => this.connect(), 1500);
+      };
+      if (!this.onOwnerLost) {
+        retry();
+        return;
+      }
+      this.onOwnerLost().then((tookOver) => {
+        if (!tookOver) retry();
+      }, retry);
     });
   }
   nextId() {
@@ -25199,6 +25215,64 @@ var BridgeClient = class {
       pending.reject(new Error(reason));
     }
     this.pending.clear();
+  }
+};
+
+// server/src/auto-bridge.ts
+var AutoBridge = class _AutoBridge {
+  constructor(port2, host) {
+    this.port = port2;
+    this.host = host;
+  }
+  current;
+  closed = false;
+  static async create(port2, host = "127.0.0.1") {
+    const auto = new _AutoBridge(port2, host);
+    auto.current = await auto.ownOrJoin();
+    return auto;
+  }
+  get mode() {
+    return this.current instanceof FigmaBridge ? "owner" : "peer";
+  }
+  status() {
+    return this.current.status();
+  }
+  request(command, params = {}, timeoutMs = 3e4) {
+    return this.current.request(command, params, timeoutMs);
+  }
+  close() {
+    this.closed = true;
+    this.current.close();
+  }
+  async ownOrJoin() {
+    try {
+      return await FigmaBridge.create(this.port, this.host);
+    } catch (error2) {
+      if (error2.code !== "EADDRINUSE") throw error2;
+      console.error(`[open-figma-mcp] port ${this.port} in use; joining existing bridge as peer`);
+      return new BridgeClient(this.port, this.host, () => this.takeOver());
+    }
+  }
+  /** Called by the peer when it loses the owner. Resolves true if this process is now the owner. */
+  async takeOver() {
+    if (this.closed) return false;
+    let owner;
+    try {
+      owner = await FigmaBridge.create(this.port, this.host);
+    } catch (error2) {
+      if (error2.code === "EADDRINUSE") return false;
+      console.error("[open-figma-mcp] bridge takeover failed:", error2);
+      return false;
+    }
+    if (this.closed) {
+      owner.close();
+      return false;
+    }
+    const previous = this.current;
+    this.current = owner;
+    previous.close();
+    console.error("[open-figma-mcp] bridge owner went away; this server took over the bridge");
+    return true;
   }
 };
 
@@ -25255,20 +25329,8 @@ function normalizeNodeId(nodeId) {
 
 // server/src/index.ts
 var port = Number(process.env.FIGMA_MCP_PORT || 18765);
-var bridge = await createBridge(port);
+var bridge = await AutoBridge.create(port);
 var registryStore = new ScreenRegistryStore();
-async function createBridge(port2) {
-  try {
-    return await FigmaBridge.create(port2);
-  } catch (error2) {
-    const err = error2;
-    if (err.code === "EADDRINUSE") {
-      console.error(`[open-figma-mcp] port ${port2} in use; joining existing bridge as peer`);
-      return new BridgeClient(port2);
-    }
-    throw err;
-  }
-}
 var server = new McpServer({
   name: "open-figma-mcp",
   version: "0.1.2"

@@ -40,9 +40,14 @@ export class BridgeClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
+  /**
+   * @param onOwnerLost Called when the connection to the owner closes. If it resolves
+   * true, this process became the owner and the client stops retrying.
+   */
   constructor(
     private readonly port: number,
-    private readonly host = "127.0.0.1"
+    private readonly host = "127.0.0.1",
+    private readonly onOwnerLost?: () => Promise<boolean>
   ) {
     this.connectionPromise = new Promise((resolve, reject) => {
       this.connectResolve = resolve;
@@ -100,6 +105,7 @@ export class BridgeClient {
       this.reconnectTimer = null;
     }
     this.rejectAllPending("Bridge client closed.");
+    this.connectReject(new Error("Bridge client closed."));
     try {
       this.socket?.close(1000, "client closed");
     } catch {
@@ -138,8 +144,18 @@ export class BridgeClient {
       this.pluginAlive = false;
       this.rejectAllPending("Bridge owner connection closed.");
       if (this.disposed) return;
-      console.error("[open-figma-mcp] peer disconnected from bridge owner; retrying in 1500ms");
-      this.reconnectTimer = setTimeout(() => this.connect(), 1500);
+      const retry = () => {
+        if (this.disposed) return;
+        console.error("[open-figma-mcp] peer disconnected from bridge owner; retrying in 1500ms");
+        this.reconnectTimer = setTimeout(() => this.connect(), 1500);
+      };
+      if (!this.onOwnerLost) {
+        retry();
+        return;
+      }
+      this.onOwnerLost().then((tookOver) => {
+        if (!tookOver) retry();
+      }, retry);
     });
   }
 

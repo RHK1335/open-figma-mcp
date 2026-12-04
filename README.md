@@ -5,7 +5,7 @@
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/tools-85-blue" alt="85 tools" />
-  <img src="https://img.shields.io/badge/tests-36%20passing-brightgreen" alt="36 tests passing" />
+  <img src="https://img.shields.io/badge/tests-39%20passing-brightgreen" alt="39 tests passing" />
   <a href="https://github.com/Hemil4/open-figma-mcp"><img src="https://img.shields.io/badge/fork%20of-Hemil4%2Fopen--figma--mcp-lightgrey" alt="Fork of Hemil4/open-figma-mcp" /></a>
 </p>
 
@@ -42,7 +42,7 @@ Empty or default fields are no longer written, so output is shorter and easier f
 AI agent ⇄ MCP server (Node.js) ⇄ ws://127.0.0.1:18765 ⇄ Figma plugin ⇄ your Figma file
 ```
 
-Your AI tool starts the server. The plugin, running in Figma Desktop, connects to it, and every tool call makes the round trip. Several AI tools can share one plugin at the same time.
+Your AI tool starts the server. The plugin, running in Figma Desktop, connects to it, and every tool call makes the round trip. Several AI tools can share one plugin at the same time. If the one that started the bridge closes, another running one takes it over and the plugin reconnects on its own.
 
 ---
 
@@ -310,7 +310,7 @@ Only needed if you change the source code.
 ```bash
 npm install        # dev tools: TypeScript, esbuild, tsx
 npm run build      # server + plugin
-npm test           # 36 tests, Node's built-in runner
+npm test           # 39 tests, Node's built-in runner
 npm run typecheck  # server types
 npm run dev        # run the server from source
 ```
