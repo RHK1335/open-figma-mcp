@@ -48,19 +48,35 @@ Your AI tool starts the server. The plugin, running in Figma Desktop, connects t
 
 ## Quick start
 
-**1. Build**
+**No `npm install`, no build.** The ready-to-run files are already in the repo. You only need:
+
+- [Node.js](https://nodejs.org) 18 or newer
+- Figma Desktop (the plugin does not run in the browser)
+
+**1. Download**
+
+Either clone it:
 
 ```bash
 git clone https://github.com/RHK1335/open-figma-mcp.git
-cd open-figma-mcp
-npm install
-npm run build
 ```
 
-**2. Add it to your AI tool** (use the full path to your clone)
+or, on GitHub, click **Code → Download ZIP** and extract it.
+
+Put the folder somewhere it will stay, for example `C:\Tools\open-figma-mcp` or `~/tools/open-figma-mcp`. Your AI tool runs the server from this path, so don't leave it in a folder you clean out.
+
+**2. Add it to your AI tool**
+
+Replace the path with the full path to your folder:
 
 ```bash
 claude mcp add -s user open-figma-mcp -- node /path/to/open-figma-mcp/server/dist/index.js
+```
+
+On Windows, put the path in quotes:
+
+```bash
+claude mcp add -s user open-figma-mcp -- node "C:\Tools\open-figma-mcp\server\dist\index.js"
 ```
 
 <details>
@@ -104,10 +120,24 @@ codex mcp add open-figma-mcp -- node /path/to/open-figma-mcp/server/dist/index.j
 **3. Install the Figma plugin**
 
 1. In Figma Desktop: **Plugins → Development → Import plugin from manifest…**
-2. Pick `plugin/manifest.json` from your clone.
+2. Pick `plugin/manifest.json` from your folder.
 3. Open a file and run **Plugins → Development → Open Figma MCP**. It should say **Connected**.
 
-If it says **Disconnected**, start a session in your AI tool first, then click **Reconnect**. After pulling new plugin code, just close and reopen the plugin window.
+**4. Try it**
+
+Start a new session in your AI tool and ask something like *"What is selected in Figma?"* or *"Run figma_status"*.
+
+**If something doesn't work**
+
+| Problem | Fix |
+|---------|-----|
+| Plugin says **Disconnected** | Start a session in your AI tool first, then click **Reconnect** in the plugin |
+| `node` is not found | Install Node.js, then restart your AI tool (and terminal) |
+| The AI tool doesn't list any `figma_` tools | Check the path in step 2 points to `server/dist/index.js` and that the file exists |
+
+**Updating**
+
+Run `git pull`, or download the ZIP again and replace the folder. Then restart your AI tool and close and reopen the plugin window. Nothing needs to be rebuilt.
 
 > The `open-figma-mcp` package on npm is the original upstream release and does not include this fork's changes.
 
@@ -273,7 +303,12 @@ The registry is saved to `.open-figma-mcp/screen-registry.json` and keeps workin
 
 ## Development
 
+Only needed if you change the source code.
+
+`server/dist/index.js` is a single bundled file that includes all dependencies, and `plugin/dist/code.js` is the bundled plugin. Both are committed so users can run the project without installing anything. After changing anything in `server/src` or `plugin/src`, rebuild and commit the `dist` files together with your change.
+
 ```bash
+npm install        # dev tools: TypeScript, esbuild, tsx
 npm run build      # server + plugin
 npm test           # 36 tests, Node's built-in runner
 npm run typecheck  # server types

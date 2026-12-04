@@ -1,0 +1,3 @@
+# Built files are committed so the project runs without npm install.
+server/dist/** linguist-generated=true eol=lf
+plugin/dist/** linguist-generated=true eol=lf
