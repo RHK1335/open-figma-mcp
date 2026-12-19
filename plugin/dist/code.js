@@ -787,6 +787,176 @@
     return results;
   }
 
+  // plugin/src/pages.ts
+  var FIGMA_LOAD_TIMEOUT = /unable to establish connection to figma/i;
+  function isFigmaLoadTimeout(error) {
+    return FIGMA_LOAD_TIMEOUT.test(error instanceof Error ? error.message : String(error));
+  }
+  var activity = null;
+  var lastLoadFailure = null;
+  var loadedPages = /* @__PURE__ */ new Set();
+  function setActivity(next) {
+    activity = next ? __spreadValues(__spreadValues({}, activity), next) : null;
+  }
+  function getActivity() {
+    return activity;
+  }
+  function getLastLoadFailure() {
+    return lastLoadFailure;
+  }
+  function recordLoadFailure(failure) {
+    lastLoadFailure = __spreadValues({ at: (/* @__PURE__ */ new Date()).toISOString() }, failure);
+  }
+  function markPageLoaded(pageId) {
+    loadedPages.add(pageId);
+  }
+  var FigmaLoadTimeoutError = class extends Error {
+    constructor(message, attempts, elapsedMs, original) {
+      super(message);
+      this.attempts = attempts;
+      this.elapsedMs = elapsedMs;
+      this.original = original;
+      this.name = "FigmaLoadTimeoutError";
+    }
+  };
+  var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function withLoadRetry(fn, options = {}) {
+    var _a, _b, _c, _d, _e, _f;
+    const attempts = Math.max(1, (_a = options.attempts) != null ? _a : 5);
+    const budgetMs = (_b = options.budgetMs) != null ? _b : 55e3;
+    const delayMs = (_c = options.delayMs) != null ? _c : 250;
+    const now = (_d = options.now) != null ? _d : Date.now;
+    const sleep = (_e = options.sleep) != null ? _e : defaultSleep;
+    const start = now();
+    let attempt = 0;
+    for (; ; ) {
+      attempt += 1;
+      try {
+        return await fn();
+      } catch (error) {
+        if (!isFigmaLoadTimeout(error)) throw error;
+        const elapsedMs = now() - start;
+        if (attempt >= attempts || elapsedMs >= budgetMs) {
+          throw new FigmaLoadTimeoutError(
+            error instanceof Error ? error.message : String(error),
+            attempt,
+            elapsedMs,
+            error instanceof Error ? error.message : String(error)
+          );
+        }
+        (_f = options.onRetry) == null ? void 0 : _f.call(options, attempt, error);
+        await sleep(delayMs);
+      }
+    }
+  }
+  function loadTimeoutMessage(target, attempts, elapsedMs) {
+    var _a;
+    const page = target.pageId ? `page "${(_a = target.pageName) != null ? _a : "?"}" (${target.pageId})` : "the page that holds this node";
+    const what = target.nodeId ? `node ${target.nodeId}: Figma could not load ${page}` : `Figma could not load ${page}`;
+    const seconds = Math.round(elapsedMs / 1e3);
+    const tries = attempts === 1 ? "1 attempt" : `${attempts} attempts`;
+    const fix = target.pageId ? `Open the page in Figma (or call figma_navigate_to_page with pageId ${target.pageId}), then retry.` : "Open the page in Figma, or call figma_load_page / figma_navigate_to_page with its pageId, then retry; pass pageId with the request when you know it.";
+    return `Page load timed out for ${what}. Figma stops each page load after about 10 s and the page did not finish in ${tries} (${seconds} s). The plugin and the bridge are connected; this is not a network problem. The page is probably very large. ${fix}`;
+  }
+  async function ensurePageLoaded(page, options = {}) {
+    var _a;
+    const now = (_a = options.now) != null ? _a : Date.now;
+    if (loadedPages.has(page.id) || typeof page.loadAsync !== "function") {
+      return { id: page.id, name: page.name, alreadyLoaded: true, attempts: 0, elapsedMs: 0 };
+    }
+    const start = now();
+    let attempts = 1;
+    setActivity({ stage: "loading page", command: options.command, pageId: page.id, pageName: page.name, attempt: 1 });
+    try {
+      await withLoadRetry(() => page.loadAsync.call(page), __spreadProps(__spreadValues({}, options), {
+        onRetry: (attempt, error) => {
+          var _a2;
+          attempts = attempt + 1;
+          setActivity({ stage: "loading page (retry)", pageId: page.id, pageName: page.name, attempt: attempts });
+          (_a2 = options.onRetry) == null ? void 0 : _a2.call(options, attempt, error);
+        }
+      }));
+    } catch (error) {
+      if (error instanceof FigmaLoadTimeoutError) {
+        recordLoadFailure({ command: options.command, pageId: page.id, pageName: page.name, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
+        throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+      }
+      throw error;
+    }
+    loadedPages.add(page.id);
+    return { id: page.id, name: page.name, alreadyLoaded: false, attempts, elapsedMs: now() - start };
+  }
+  function nameMatches(node, query) {
+    var _a;
+    return !query || String((_a = node.name) != null ? _a : "").toLowerCase().includes(query);
+  }
+  function findMatches(root, match) {
+    var _a;
+    const { query, types } = match;
+    const accepts = (node) => (!types || types.has(node.type)) && nameMatches(node, query);
+    const found = [];
+    if (root.type !== "PAGE" && root.type !== "DOCUMENT" && accepts(root)) found.push(root);
+    let descendants = null;
+    if (types && types.size > 0 && typeof root.findAllWithCriteria === "function") {
+      try {
+        descendants = root.findAllWithCriteria({ types: Array.from(types) }).filter((node) => nameMatches(node, query));
+      } catch (e) {
+        descendants = null;
+      }
+    }
+    if (!descendants && typeof root.findAll === "function") descendants = root.findAll((node) => accepts(node));
+    if (!descendants) {
+      descendants = [];
+      const stack = [...(_a = root.children) != null ? _a : []].reverse();
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (accepts(node)) descendants.push(node);
+        if (node.children) for (let index = node.children.length - 1; index >= 0; index -= 1) stack.push(node.children[index]);
+      }
+    }
+    return found.concat(descendants);
+  }
+  async function searchPages(pages, visit, options = {}) {
+    var _a, _b, _c, _d;
+    const now = (_a = options.now) != null ? _a : Date.now;
+    const budget = (_b = options.timeBudgetMs) != null ? _b : 4e4;
+    const load = (_c = options.load) != null ? _c : ((page) => ensurePageLoaded(page, { command: options.command }));
+    const start = now();
+    const report = { scope: "document", searchedPages: [], skippedPages: [], truncated: false, elapsedMs: 0 };
+    for (let index = 0; index < pages.length; index += 1) {
+      const page = pages[index];
+      if (now() - start >= budget) {
+        report.truncated = true;
+        report.reason = "timeBudget";
+        for (const rest of pages.slice(index)) report.skippedPages.push({ id: rest.id, name: rest.name, reason: "time budget spent" });
+        break;
+      }
+      const pageStart = now();
+      try {
+        await load(page);
+      } catch (error) {
+        report.truncated = true;
+        report.reason = (_d = report.reason) != null ? _d : "pageLoad";
+        report.skippedPages.push({ id: page.id, name: page.name, reason: error instanceof Error ? error.message : String(error) });
+        continue;
+      }
+      setActivity({ stage: "searching page", command: options.command, pageId: page.id, pageName: page.name, attempt: void 0 });
+      const done = await visit(page);
+      report.searchedPages.push({ id: page.id, name: page.name, ms: now() - pageStart });
+      if (done) {
+        const rest = pages.slice(index + 1);
+        if (rest.length > 0) {
+          report.truncated = true;
+          report.reason = "limit";
+          for (const skipped of rest) report.skippedPages.push({ id: skipped.id, name: skipped.name, reason: "limit reached" });
+        }
+        break;
+      }
+    }
+    report.elapsedMs = now() - start;
+    return report;
+  }
+
   // plugin/src/code.ts
   figma.showUI(__html__, { width: 280, height: 156 });
   figma.ui.onmessage = async (message) => {
@@ -796,25 +966,45 @@
       }
       return;
     }
+    const startedAt = Date.now();
+    setActivity({ stage: "running", command: message.command, pageId: void 0, pageName: void 0, nodeId: void 0, attempt: void 0 });
+    const heartbeat = setInterval(() => {
+      figma.ui.postMessage({ type: "progress", requestId: message.id, command: message.command, elapsedMs: Date.now() - startedAt, activity: getActivity() });
+    }, PROGRESS_INTERVAL_MS);
     try {
       const result = await handleCommand(message);
       figma.ui.postMessage({ id: message.id, ok: true, result });
-      postPluginStatus();
     } catch (error) {
       figma.ui.postMessage({
         id: message.id,
         ok: false,
-        error: error instanceof Error ? error.message : String(error)
+        error: describeError(error, message.command, Date.now() - startedAt)
       });
+    } finally {
+      clearInterval(heartbeat);
+      setActivity(null);
+      postPluginStatus();
     }
   };
+  var PROGRESS_INTERVAL_MS = 5e3;
+  function describeError(error, command, elapsedMs) {
+    const text = error instanceof Error ? error.message : String(error);
+    if (error instanceof FigmaLoadTimeoutError || !isFigmaLoadTimeout(error)) return text;
+    const activity2 = getActivity();
+    const target = { pageId: activity2 == null ? void 0 : activity2.pageId, pageName: activity2 == null ? void 0 : activity2.pageName, nodeId: activity2 == null ? void 0 : activity2.nodeId };
+    recordLoadFailure(__spreadProps(__spreadValues({ command }, target), { attempts: 1, elapsedMs, error: text }));
+    return `${loadTimeoutMessage(target, 1, elapsedMs)} (while running ${command})`;
+  }
   figma.on("selectionchange", postPluginStatus);
   figma.on("currentpagechange", postPluginStatus);
   postPluginStatus();
   async function handleCommand(message) {
     var _a;
     const params = message.params || {};
+    if (PAGE_HINT_COMMANDS.has(message.command)) await preloadHintedPage(params, message.command);
     switch (message.command) {
+      case "load_page":
+        return loadPage(params);
       case "get_document":
         return getDocument(params);
       case "get_metadata":
@@ -983,6 +1173,19 @@
         throw new Error(`Unknown command: ${message.command}`);
     }
   }
+  var PAGE_HINT_COMMANDS = /* @__PURE__ */ new Set(["get_node", "get_nodes_info", "get_design_context", "get_screenshot"]);
+  async function preloadHintedPage(params, command) {
+    if (typeof params.pageId !== "string" || !params.pageId) return;
+    await ensurePageLoaded(findPage({ pageId: normalizeNodeId(params.pageId) }), { command });
+  }
+  async function loadPage(params) {
+    const page = findPage(params);
+    const result = await ensurePageLoaded(page, { command: "load_page" });
+    return __spreadProps(__spreadValues({}, result), { name: page.name, childCount: page.children.length });
+  }
+  async function loadAllPagesForTraversal(command = "load_all_pages") {
+    for (const page of figma.root.children) await ensurePageLoaded(page, { command });
+  }
   function postPluginStatus() {
     figma.ui.postMessage({
       type: "plugin_status",
@@ -990,7 +1193,9 @@
         fileName: figma.root.name,
         pageId: figma.currentPage.id,
         pageName: figma.currentPage.name,
-        selectionCount: figma.currentPage.selection.length
+        selectionCount: figma.currentPage.selection.length,
+        activity: getActivity(),
+        lastLoadFailure: getLastLoadFailure()
       }
     });
   }
@@ -998,7 +1203,7 @@
     var _a;
     const depth = clamp(Number((_a = params.depth) != null ? _a : 2), 0, 6);
     const detail = parseDetail(params.detail);
-    if (depth > 0) await loadAllPagesForTraversal();
+    if (depth > 0) await loadAllPagesForTraversal("get_document");
     const ctx = createContext(detail);
     return {
       fileName: figma.root.name,
@@ -1045,22 +1250,20 @@
     var _a;
     const query = String(params.query || "").toLowerCase();
     const limit = clamp(Number((_a = params.limit) != null ? _a : 50), 1, 500);
-    const types = Array.isArray(params.types) ? new Set(params.types.map(String)) : null;
-    const root = await getSearchRoot(params);
+    const types = typeSet(params.types);
     const results = [];
     const ctx = createContext("compact");
-    await walk(root, async (node) => {
-      if (results.length >= limit) return;
-      if (!("name" in node) || !("type" in node) || node.type === "DOCUMENT") return;
-      if (query && !node.name.toLowerCase().includes(query)) return;
-      if (types && !types.has(node.type)) return;
-      results.push(await serializeTree(node, 0, ctx, false));
+    const report = await runSearch(params, "search_nodes", async (root) => {
+      for (const node of findMatches(root, { query, types })) {
+        if (results.length >= limit) break;
+        results.push(await serializeTree(node, 0, ctx, false));
+      }
+      return results.length >= limit;
     });
-    return { query, count: results.length, results };
+    return __spreadValues({ query, count: results.length, results }, report);
   }
   async function scanTextNodes(params) {
     var _a;
-    const root = await getSearchRoot(params);
     const limit = clamp(Number((_a = params.limit) != null ? _a : 500), 1, 2e3);
     const results = [];
     const styleNames = /* @__PURE__ */ new Map();
@@ -1077,9 +1280,15 @@
       }
       return styleNames.get(id);
     };
-    await walk(root, async (node) => {
-      if (results.length >= limit || node.type !== "TEXT") return;
-      const text = node;
+    const report = await runSearch(params, "scan_text_nodes", async (root) => {
+      for (const node of findMatches(root, { types: /* @__PURE__ */ new Set(["TEXT"]) })) {
+        if (results.length >= limit) break;
+        await addText(node);
+      }
+      return results.length >= limit;
+    });
+    return __spreadValues({ count: results.length, results }, report);
+    async function addText(text) {
       const entry = {
         id: text.id,
         name: text.name,
@@ -1095,22 +1304,23 @@
       if (isMixed(fills)) entry.fills = "mixed";
       else if (Array.isArray(fills) && fills.length > 0) entry.fills = serializePaints(fills);
       results.push(entry);
-    });
-    return { count: results.length, results };
+    }
   }
   async function scanNodesByTypes(params) {
     var _a;
     const types = new Set((Array.isArray(params.types) ? params.types : []).map(String));
     if (types.size === 0) throw new Error("types must be a non-empty array.");
-    const root = await getSearchRoot(params);
     const limit = clamp(Number((_a = params.limit) != null ? _a : 500), 1, 2e3);
     const results = [];
     const ctx = createContext("compact");
-    await walk(root, async (node) => {
-      if (results.length >= limit || !types.has(node.type)) return;
-      results.push(await serializeTree(node, 0, ctx, false));
+    const report = await runSearch(params, "scan_nodes_by_types", async (root) => {
+      for (const node of findMatches(root, { types })) {
+        if (results.length >= limit) break;
+        results.push(await serializeTree(node, 0, ctx, false));
+      }
+      return results.length >= limit;
     });
-    return { types: Array.from(types), count: results.length, results };
+    return __spreadValues({ types: Array.from(types), count: results.length, results }, report);
   }
   async function getReactions(params) {
     const node = await requireNode(String(params.nodeId));
@@ -1129,19 +1339,20 @@
     };
   }
   async function getFonts(params) {
-    const root = await getSearchRoot(params);
     const used = /* @__PURE__ */ new Map();
-    await walk(root, async (node) => {
-      if (node.type !== "TEXT") return;
-      const fontName = node.fontName;
-      if (!isMixed(fontName)) used.set(`${fontName.family}::${fontName.style}`, fontName);
+    const report = await runSearch(params, "get_fonts", (root) => {
+      for (const node of findMatches(root, { types: /* @__PURE__ */ new Set(["TEXT"]) })) {
+        const fontName = node.fontName;
+        if (!isMixed(fontName)) used.set(`${fontName.family}::${fontName.style}`, fontName);
+      }
+      return false;
     });
     let available;
     const listFonts = figma.listAvailableFontsAsync;
     if (typeof listFonts === "function" && params.includeAvailable === true) {
       available = await listFonts.call(figma);
     }
-    return { used: Array.from(used.values()), available };
+    return __spreadValues({ used: Array.from(used.values()), available }, report);
   }
   async function getStyles() {
     const paint = await getLocalStyles("Paint");
@@ -1206,16 +1417,11 @@
   }
   async function getLocalComponents() {
     var _a;
-    await loadAllPagesForTraversal();
-    const root = figma.root;
-    let nodes;
-    if (typeof root.findAllWithCriteria === "function") {
-      nodes = root.findAllWithCriteria({ types: ["COMPONENT_SET", "COMPONENT"] });
-    } else {
-      nodes = [];
-      await walk(figma.root, async (node) => {
-        if (node.type === "COMPONENT_SET" || node.type === "COMPONENT") nodes.push(node);
-      });
+    const nodes = [];
+    const types = /* @__PURE__ */ new Set(["COMPONENT_SET", "COMPONENT"]);
+    for (const page of figma.root.children) {
+      await ensurePageLoaded(page, { command: "get_local_components" });
+      nodes.push(...findMatches(page, { types }));
     }
     const components = [];
     for (const node of nodes) {
@@ -1225,21 +1431,23 @@
     return { components };
   }
   async function getAnnotations(params) {
-    const root = await getSearchRoot(params);
     const annotations = [];
-    await walk(root, async (node) => {
-      const anyNode = node;
-      const keys = typeof anyNode.getPluginDataKeys === "function" ? anyNode.getPluginDataKeys() : [];
-      const annotationKeys = keys.filter((key) => key.toLowerCase().includes("annotation"));
-      if (annotationKeys.length > 0) {
+    const annotationKeys = (node) => (typeof node.getPluginDataKeys === "function" ? node.getPluginDataKeys() : []).filter((key) => key.toLowerCase().includes("annotation"));
+    const report = await runSearch(params, "get_annotations", (root) => {
+      const anyRoot = root;
+      const nodes = typeof anyRoot.findAll === "function" ? anyRoot.findAll((node) => annotationKeys(node).length > 0) : [];
+      if (root.type !== "PAGE" && annotationKeys(anyRoot).length > 0) nodes.unshift(anyRoot);
+      for (const node of nodes) {
+        const keys = annotationKeys(node);
         annotations.push({
           nodeId: node.id,
           nodeName: node.name,
-          annotations: Object.fromEntries(annotationKeys.map((key) => [key, anyNode.getPluginData(key)]))
+          annotations: Object.fromEntries(keys.map((key) => [key, node.getPluginData(key)]))
         });
       }
+      return false;
     });
-    return { annotations };
+    return __spreadValues({ annotations }, report);
   }
   async function exportTokens() {
     const styles = await getStyles();
@@ -2116,8 +2324,20 @@
     return { screen: await serializeNode(screen, 1, "compact"), created };
   }
   async function requireNode(nodeId) {
-    const node = await figma.getNodeByIdAsync(normalizeNodeId(nodeId));
+    const id = normalizeNodeId(nodeId);
+    let node;
+    setActivity({ stage: "reading node (Figma loads its page if needed)", nodeId: id });
+    try {
+      node = await withLoadRetry(() => figma.getNodeByIdAsync(id), {
+        onRetry: (attempt) => setActivity({ stage: "reading node (page load retry)", nodeId: id, attempt: attempt + 1 })
+      });
+    } catch (error) {
+      if (!(error instanceof FigmaLoadTimeoutError)) throw error;
+      recordLoadFailure({ nodeId: id, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
+      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+    }
     if (!node) throw new Error(`Node not found: ${nodeId}`);
+    if (node.type === "PAGE") await ensurePageLoaded(node);
     return node;
   }
   async function requireSceneNode(nodeId) {
@@ -2134,13 +2354,31 @@
     if (typeof params.nodeId === "string" && params.nodeId) return [normalizeNodeId(params.nodeId)];
     return [];
   }
-  async function getSearchRoot(params) {
-    if (typeof params.nodeId === "string" && params.nodeId) return requireNode(params.nodeId);
-    if (params.scope === "document") {
-      await loadAllPagesForTraversal();
-      return figma.root;
+  async function runSearch(params, command, visit) {
+    const skipInvisible = params.skipInvisibleInstanceChildren === true;
+    const previousSkip = figma.skipInvisibleInstanceChildren;
+    if (skipInvisible) figma.skipInvisibleInstanceChildren = true;
+    try {
+      if (typeof params.nodeId === "string" && params.nodeId) {
+        await visit(await requireNode(params.nodeId));
+        return void 0;
+      }
+      const pageIds = Array.isArray(params.pageIds) ? new Set(params.pageIds.map((id) => normalizeNodeId(String(id)))) : null;
+      if (params.scope === "document" || pageIds) {
+        const pages = figma.root.children.filter((page) => !pageIds || pageIds.has(page.id));
+        if (pageIds && pages.length === 0) throw new Error(`None of pageIds were found: ${Array.from(pageIds).join(", ")}`);
+        const timeBudgetMs = params.timeBudgetMs == null ? void 0 : clamp(Number(params.timeBudgetMs), 1e3, 6e5);
+        return searchPages(pages, (page) => visit(page), { timeBudgetMs, command });
+      }
+      markPageLoaded(figma.currentPage.id);
+      await visit(figma.currentPage);
+      return void 0;
+    } finally {
+      if (skipInvisible) figma.skipInvisibleInstanceChildren = previousSkip;
     }
-    return figma.currentPage;
+  }
+  function typeSet(value) {
+    return Array.isArray(value) && value.length > 0 ? new Set(value.map(String)) : null;
   }
   async function getParentNode(parentId) {
     if (!parentId) return figma.currentPage;
@@ -2502,16 +2740,6 @@
     if ("children" in node) {
       for (const child of node.children) await walk(child, visitor);
     }
-  }
-  async function loadAllPagesForTraversal() {
-    if (typeof figma.loadAllPagesAsync === "function") {
-      await figma.loadAllPagesAsync();
-      return;
-    }
-    await Promise.all(figma.root.children.map((page) => {
-      const load = page.loadAsync;
-      return typeof load === "function" ? load.call(page) : Promise.resolve();
-    }));
   }
   function parseDetail(value) {
     return value === "minimal" || value === "compact" || value === "full" ? value : "compact";

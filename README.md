@@ -168,7 +168,7 @@ Run `git pull`, or download the ZIP again and replace the folder. Then restart y
 | `figma_get_node` | Single node by ID |
 | `figma_get_nodes_info` | Multiple nodes by ID |
 | `figma_get_design_context` | Depth-limited tree for selection, page, node(s) or screen |
-| `figma_search_nodes` | Find nodes by name/type (page, whole document or subtree) |
+| `figma_search_nodes` | Find nodes by name/type (page, whole document or subtree). A document search goes page by page, stops at `limit`, and after `timeBudgetMs` (default 40 s) returns a partial result with `truncated`, `searchedPages` and `skippedPages` |
 | `figma_scan_text_nodes` | All text nodes under a scope |
 | `figma_scan_nodes_by_types` | All nodes of given types under a scope |
 | `figma_get_viewport` | Viewport center and zoom |
@@ -243,6 +243,7 @@ Run `git pull`, or download the ZIP again and replace the folder. Then restart y
 | Tool | Description |
 |------|-------------|
 | `figma_navigate_to_page` / `figma_add_page` / `figma_rename_page` / `figma_delete_page` | Manage pages |
+| `figma_load_page` | Load a page without switching to it (retries Figma's ~10 s page-load limit on very large pages) |
 | `figma_group_nodes` / `figma_ungroup_nodes` | Group or ungroup |
 | `figma_create_component_set` | Combine components into a set |
 | `figma_swap_component` | Swap an instance's main component |
@@ -295,6 +296,12 @@ The registry is saved to `.open-figma-mcp/screen-registry.json` and keeps workin
 | `FIGMA_MCP_EXPORT_DIR` | current folder | Where exported files may be written |
 | `FIGMA_MCP_ALLOW_ANY_PATH` | off | `1` allows writing exports anywhere |
 | `FIGMA_MCP_REGISTRY_PATH` | `.open-figma-mcp/screen-registry.json` | Screen registry location |
+| `OPEN_FIGMA_MCP_TIMEOUT_MS` | per tool (30–120 s) | Raises every tool's wait for the plugin; it never lowers one |
+| `OPEN_FIGMA_MCP_MAX_WAIT_MS` | `600000` | Longest the bridge waits for one request, even while the plugin reports progress |
+
+### Large files
+
+The plugin uses `documentAccess: "dynamic-page"`, so Figma loads a page the first time something on it is read. Figma gives that load about 10 s; on a very large page it fails with *"Unable to establish connection to Figma after 10 seconds. Please check your internet connection."* even though the connection is fine. The plugin retries such loads, reports progress to the bridge every 5 s (the wait restarts with each report), and when a page still cannot be loaded says which page or node it was, that it is not a network problem, and what to do (open the page, or `figma_load_page` / `pageId`). `figma_status` shows the last failure (`lastPluginStatus.lastLoadFailure`) and the last bridge error (`lastError`).
 
 ## Security
 

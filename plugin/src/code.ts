@@ -12,6 +12,21 @@ import {
   summarizeComponent
 } from "./serialize";
 import { exportNodes } from "./export";
+import {
+  ensurePageLoaded,
+  FigmaLoadTimeoutError,
+  findMatches,
+  getActivity,
+  getLastLoadFailure,
+  isFigmaLoadTimeout,
+  loadTimeoutMessage,
+  markPageLoaded,
+  recordLoadFailure,
+  searchPages,
+  setActivity,
+  withLoadRetry,
+  type PageSearchReport
+} from "./pages";
 
 figma.showUI(__html__, { width: 280, height: 156 });
 
@@ -31,18 +46,42 @@ figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: num
     return;
   }
 
+  // While a request runs, tell the bridge every few seconds that the plugin is still
+  // working (and on what), so a slow page load is not mistaken for a dead plugin.
+  // The message has no top-level id, so bridges that predate it ignore it.
+  const startedAt = Date.now();
+  setActivity({ stage: "running", command: message.command, pageId: undefined, pageName: undefined, nodeId: undefined, attempt: undefined });
+  const heartbeat = setInterval(() => {
+    figma.ui.postMessage({ type: "progress", requestId: message.id, command: message.command, elapsedMs: Date.now() - startedAt, activity: getActivity() });
+  }, PROGRESS_INTERVAL_MS);
+
   try {
     const result = await handleCommand(message);
     figma.ui.postMessage({ id: message.id, ok: true, result });
-    postPluginStatus();
   } catch (error) {
     figma.ui.postMessage({
       id: message.id,
       ok: false,
-      error: error instanceof Error ? error.message : String(error)
+      error: describeError(error, message.command, Date.now() - startedAt)
     });
+  } finally {
+    clearInterval(heartbeat);
+    setActivity(null);
+    postPluginStatus();
   }
 };
+
+const PROGRESS_INTERVAL_MS = 5000;
+
+/** Error text for the bridge. Figma's own page-load error blames the network; say what it is. */
+function describeError(error: unknown, command: string, elapsedMs: number) {
+  const text = error instanceof Error ? error.message : String(error);
+  if (error instanceof FigmaLoadTimeoutError || !isFigmaLoadTimeout(error)) return text;
+  const activity = getActivity();
+  const target = { pageId: activity?.pageId, pageName: activity?.pageName, nodeId: activity?.nodeId };
+  recordLoadFailure({ command, ...target, attempts: 1, elapsedMs, error: text });
+  return `${loadTimeoutMessage(target, 1, elapsedMs)} (while running ${command})`;
+}
 
 figma.on("selectionchange", postPluginStatus);
 figma.on("currentpagechange", postPluginStatus);
@@ -50,8 +89,11 @@ postPluginStatus();
 
 async function handleCommand(message: BridgeRequest) {
   const params = message.params || {};
+  if (PAGE_HINT_COMMANDS.has(message.command)) await preloadHintedPage(params, message.command);
 
   switch (message.command) {
+    case "load_page":
+      return loadPage(params);
     case "get_document":
       return getDocument(params);
     case "get_metadata":
@@ -227,6 +269,26 @@ async function handleCommand(message: BridgeRequest) {
   }
 }
 
+/** Read commands that accept pageId as "the page that holds the node": loaded first. */
+const PAGE_HINT_COMMANDS = new Set(["get_node", "get_nodes_info", "get_design_context", "get_screenshot"]);
+
+async function preloadHintedPage(params: Record<string, unknown>, command: string) {
+  if (typeof params.pageId !== "string" || !params.pageId) return;
+  await ensurePageLoaded(findPage({ pageId: normalizeNodeId(params.pageId) }) as any, { command });
+}
+
+/** Loads a page (Figma keeps it loaded for the session) without switching to it. */
+async function loadPage(params: Record<string, unknown>) {
+  const page = findPage(params);
+  const result = await ensurePageLoaded(page as any, { command: "load_page" });
+  return { ...result, name: page.name, childCount: page.children.length };
+}
+
+/** Loads every page, one at a time, instead of figma.loadAllPagesAsync(). */
+async function loadAllPagesForTraversal(command = "load_all_pages") {
+  for (const page of figma.root.children) await ensurePageLoaded(page as any, { command });
+}
+
 function postPluginStatus() {
   figma.ui.postMessage({
     type: "plugin_status",
@@ -234,7 +296,9 @@ function postPluginStatus() {
       fileName: figma.root.name,
       pageId: figma.currentPage.id,
       pageName: figma.currentPage.name,
-      selectionCount: figma.currentPage.selection.length
+      selectionCount: figma.currentPage.selection.length,
+      activity: getActivity(),
+      lastLoadFailure: getLastLoadFailure()
     }
   });
 }
@@ -242,7 +306,7 @@ function postPluginStatus() {
 async function getDocument(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
   const detail = parseDetail(params.detail);
-  if (depth > 0) await loadAllPagesForTraversal();
+  if (depth > 0) await loadAllPagesForTraversal("get_document");
   const ctx = createContext(detail);
   return {
     fileName: figma.root.name,
@@ -293,24 +357,22 @@ async function getDesignContext(params: Record<string, unknown>) {
 async function searchNodes(params: Record<string, unknown>) {
   const query = String(params.query || "").toLowerCase();
   const limit = clamp(Number(params.limit ?? 50), 1, 500);
-  const types = Array.isArray(params.types) ? new Set(params.types.map(String)) : null;
-  const root = await getSearchRoot(params);
+  const types = typeSet(params.types);
   const results: unknown[] = [];
   const ctx = createContext("compact");
 
-  await walk(root, async (node) => {
-    if (results.length >= limit) return;
-    if (!("name" in node) || !("type" in node) || node.type === "DOCUMENT") return;
-    if (query && !node.name.toLowerCase().includes(query)) return;
-    if (types && !types.has(node.type)) return;
-    results.push(await serializeTree(node, 0, ctx, false));
+  const report = await runSearch(params, "search_nodes", async (root) => {
+    for (const node of findMatches(root as any, { query, types })) {
+      if (results.length >= limit) break;
+      results.push(await serializeTree(node as unknown as BaseNode, 0, ctx, false));
+    }
+    return results.length >= limit;
   });
 
-  return { query, count: results.length, results };
+  return { query, count: results.length, results, ...report };
 }
 
 async function scanTextNodes(params: Record<string, unknown>) {
-  const root = await getSearchRoot(params);
   const limit = clamp(Number(params.limit ?? 500), 1, 2000);
   const results: unknown[] = [];
   const styleNames = new Map<string, Promise<string | undefined>>();
@@ -326,9 +388,16 @@ async function scanTextNodes(params: Record<string, unknown>) {
     }
     return styleNames.get(id) as Promise<string | undefined>;
   };
-  await walk(root, async (node) => {
-    if (results.length >= limit || node.type !== "TEXT") return;
-    const text = node as TextNode;
+  const report = await runSearch(params, "scan_text_nodes", async (root) => {
+    for (const node of findMatches(root as any, { types: new Set(["TEXT"]) })) {
+      if (results.length >= limit) break;
+      await addText(node as unknown as TextNode);
+    }
+    return results.length >= limit;
+  });
+  return { count: results.length, results, ...report };
+
+  async function addText(text: TextNode) {
     const entry: Record<string, unknown> = {
       id: text.id,
       name: text.name,
@@ -344,22 +413,23 @@ async function scanTextNodes(params: Record<string, unknown>) {
     if (isMixed(fills)) entry.fills = "mixed";
     else if (Array.isArray(fills) && fills.length > 0) entry.fills = serializePaints(fills);
     results.push(entry);
-  });
-  return { count: results.length, results };
+  }
 }
 
 async function scanNodesByTypes(params: Record<string, unknown>) {
   const types = new Set((Array.isArray(params.types) ? params.types : []).map(String));
   if (types.size === 0) throw new Error("types must be a non-empty array.");
-  const root = await getSearchRoot(params);
   const limit = clamp(Number(params.limit ?? 500), 1, 2000);
   const results: unknown[] = [];
   const ctx = createContext("compact");
-  await walk(root, async (node) => {
-    if (results.length >= limit || !types.has(node.type)) return;
-    results.push(await serializeTree(node, 0, ctx, false));
+  const report = await runSearch(params, "scan_nodes_by_types", async (root) => {
+    for (const node of findMatches(root as any, { types })) {
+      if (results.length >= limit) break;
+      results.push(await serializeTree(node as unknown as BaseNode, 0, ctx, false));
+    }
+    return results.length >= limit;
   });
-  return { types: Array.from(types), count: results.length, results };
+  return { types: Array.from(types), count: results.length, results, ...report };
 }
 
 async function getReactions(params: Record<string, unknown>) {
@@ -381,12 +451,13 @@ function getViewport() {
 }
 
 async function getFonts(params: Record<string, unknown>) {
-  const root = await getSearchRoot(params);
   const used = new Map<string, FontName>();
-  await walk(root, async (node) => {
-    if (node.type !== "TEXT") return;
-    const fontName = (node as TextNode).fontName;
-    if (!isMixed(fontName)) used.set(`${fontName.family}::${fontName.style}`, fontName);
+  const report = await runSearch(params, "get_fonts", (root) => {
+    for (const node of findMatches(root as any, { types: new Set(["TEXT"]) })) {
+      const fontName = (node as unknown as TextNode).fontName;
+      if (!isMixed(fontName)) used.set(`${fontName.family}::${fontName.style}`, fontName);
+    }
+    return false;
   });
 
   let available: unknown[] | undefined;
@@ -395,7 +466,7 @@ async function getFonts(params: Record<string, unknown>) {
     available = await listFonts.call(figma);
   }
 
-  return { used: Array.from(used.values()), available };
+  return { used: Array.from(used.values()), available, ...report };
 }
 
 async function getStyles() {
@@ -472,16 +543,13 @@ async function getUsedVariableDefs(root: BaseNode) {
  * COMPONENT_SET; components outside a set are listed on their own.
  */
 async function getLocalComponents() {
-  await loadAllPagesForTraversal();
-  const root = figma.root as AnyNode;
-  let nodes: AnyNode[];
-  if (typeof root.findAllWithCriteria === "function") {
-    nodes = root.findAllWithCriteria({ types: ["COMPONENT_SET", "COMPONENT"] });
-  } else {
-    nodes = [];
-    await walk(figma.root, async (node) => {
-      if (node.type === "COMPONENT_SET" || node.type === "COMPONENT") nodes.push(node as AnyNode);
-    });
+  // Page by page: with documentAccess "dynamic-page", find* on figma.root is refused
+  // unless figma.loadAllPagesAsync() ran, which is what made large files time out.
+  const nodes: AnyNode[] = [];
+  const types = new Set(["COMPONENT_SET", "COMPONENT"]);
+  for (const page of figma.root.children) {
+    await ensurePageLoaded(page as any, { command: "get_local_components" });
+    nodes.push(...(findMatches(page as any, { types }) as AnyNode[]));
   }
   const components: unknown[] = [];
   for (const node of nodes) {
@@ -492,21 +560,24 @@ async function getLocalComponents() {
 }
 
 async function getAnnotations(params: Record<string, unknown>) {
-  const root = await getSearchRoot(params);
   const annotations: unknown[] = [];
-  await walk(root, async (node) => {
-    const anyNode = node as AnyNode;
-    const keys = typeof anyNode.getPluginDataKeys === "function" ? anyNode.getPluginDataKeys() : [];
-    const annotationKeys = keys.filter((key: string) => key.toLowerCase().includes("annotation"));
-    if (annotationKeys.length > 0) {
+  const annotationKeys = (node: AnyNode): string[] =>
+    (typeof node.getPluginDataKeys === "function" ? node.getPluginDataKeys() : []).filter((key: string) => key.toLowerCase().includes("annotation"));
+  const report = await runSearch(params, "get_annotations", (root) => {
+    const anyRoot = root as AnyNode;
+    const nodes: AnyNode[] = typeof anyRoot.findAll === "function" ? anyRoot.findAll((node: AnyNode) => annotationKeys(node).length > 0) : [];
+    if (root.type !== "PAGE" && annotationKeys(anyRoot).length > 0) nodes.unshift(anyRoot);
+    for (const node of nodes) {
+      const keys = annotationKeys(node);
       annotations.push({
         nodeId: node.id,
         nodeName: node.name,
-        annotations: Object.fromEntries(annotationKeys.map((key: string) => [key, anyNode.getPluginData(key)]))
+        annotations: Object.fromEntries(keys.map((key: string) => [key, node.getPluginData(key)]))
       });
     }
+    return false;
   });
-  return { annotations };
+  return { annotations, ...report };
 }
 
 async function exportTokens() {
@@ -1452,8 +1523,22 @@ async function generateScreen(params: Record<string, unknown>) {
 }
 
 async function requireNode(nodeId: string) {
-  const node = await figma.getNodeByIdAsync(normalizeNodeId(nodeId));
+  const id = normalizeNodeId(nodeId);
+  let node: BaseNode | null;
+  setActivity({ stage: "reading node (Figma loads its page if needed)", nodeId: id });
+  try {
+    // A node on a page that is not loaded makes Figma load that page, which it gives up
+    // on after ~10 s for very large pages. Retry; the page usually finishes eventually.
+    node = await withLoadRetry(() => figma.getNodeByIdAsync(id), {
+      onRetry: (attempt) => setActivity({ stage: "reading node (page load retry)", nodeId: id, attempt: attempt + 1 })
+    });
+  } catch (error) {
+    if (!(error instanceof FigmaLoadTimeoutError)) throw error;
+    recordLoadFailure({ nodeId: id, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
+    throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+  }
   if (!node) throw new Error(`Node not found: ${nodeId}`);
+  if (node.type === "PAGE") await ensurePageLoaded(node as any);
   return node;
 }
 
@@ -1474,14 +1559,42 @@ function getNodeIds(params: Record<string, unknown>) {
   return [];
 }
 
-/** nodeId → that node; scope "document" → every page (loaded first); otherwise the current page. */
-async function getSearchRoot(params: Record<string, unknown>): Promise<BaseNode> {
-  if (typeof params.nodeId === "string" && params.nodeId) return requireNode(params.nodeId);
-  if (params.scope === "document") {
-    await loadAllPagesForTraversal();
-    return figma.root;
+/**
+ * Runs visit on the search roots: nodeId → that node; scope "document" → every page (or
+ * pageIds), loaded and searched one at a time; otherwise the current page. visit returns
+ * true once it has enough results. A document search stops at its time budget and says
+ * which pages it did not search.
+ */
+async function runSearch(
+  params: Record<string, unknown>,
+  command: string,
+  visit: (root: BaseNode) => Promise<boolean> | boolean
+): Promise<PageSearchReport | undefined> {
+  const skipInvisible = params.skipInvisibleInstanceChildren === true;
+  const previousSkip = (figma as any).skipInvisibleInstanceChildren;
+  if (skipInvisible) (figma as any).skipInvisibleInstanceChildren = true;
+  try {
+    if (typeof params.nodeId === "string" && params.nodeId) {
+      await visit(await requireNode(params.nodeId));
+      return undefined;
+    }
+    const pageIds = Array.isArray(params.pageIds) ? new Set(params.pageIds.map((id) => normalizeNodeId(String(id)))) : null;
+    if (params.scope === "document" || pageIds) {
+      const pages = figma.root.children.filter((page) => !pageIds || pageIds.has(page.id));
+      if (pageIds && pages.length === 0) throw new Error(`None of pageIds were found: ${Array.from(pageIds).join(", ")}`);
+      const timeBudgetMs = params.timeBudgetMs == null ? undefined : clamp(Number(params.timeBudgetMs), 1000, 600000);
+      return searchPages(pages as any, (page) => visit(page as unknown as BaseNode), { timeBudgetMs, command });
+    }
+    markPageLoaded(figma.currentPage.id);
+    await visit(figma.currentPage);
+    return undefined;
+  } finally {
+    if (skipInvisible) (figma as any).skipInvisibleInstanceChildren = previousSkip;
   }
-  return figma.currentPage;
+}
+
+function typeSet(value: unknown) {
+  return Array.isArray(value) && value.length > 0 ? new Set(value.map(String)) : null;
 }
 
 async function getParentNode(parentId: unknown) {
@@ -1889,18 +2002,6 @@ async function walk(node: BaseNode, visitor: (node: BaseNode) => Promise<void>) 
   if ("children" in node) {
     for (const child of node.children) await walk(child, visitor);
   }
-}
-
-async function loadAllPagesForTraversal() {
-  if (typeof (figma as any).loadAllPagesAsync === "function") {
-    await (figma as any).loadAllPagesAsync();
-    return;
-  }
-
-  await Promise.all(figma.root.children.map((page) => {
-    const load = (page as AnyNode).loadAsync;
-    return typeof load === "function" ? load.call(page) : Promise.resolve();
-  }));
 }
 
 function parseDetail(value: unknown): DetailLevel {

@@ -1,4 +1,5 @@
 import { WebSocket } from "ws";
+import { Deadline, type LastError, type ProgressMessage } from "./waiting.js";
 
 type ClientStatus = {
   connected: boolean;
@@ -9,13 +10,14 @@ type ClientStatus = {
   pluginConnected: boolean;
   pendingRequests: number;
   lastPluginStatus: unknown;
+  lastError: LastError | null;
 };
 
 type PendingRequest = {
   command: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timeout: ReturnType<typeof setTimeout>;
+  deadline: Deadline;
 };
 
 type Message = {
@@ -25,6 +27,7 @@ type Message = {
   error?: string;
   type?: string;
   payload?: unknown;
+  requestId?: string;
 };
 
 export class BridgeClient {
@@ -34,6 +37,7 @@ export class BridgeClient {
   private connectedOnce = false;
   private pluginAlive = false;
   private lastPluginStatus: unknown = null;
+  private lastError: LastError | null = null;
   private connectionPromise: Promise<void>;
   private connectResolve!: () => void;
   private connectReject!: (err: Error) => void;
@@ -67,7 +71,8 @@ export class BridgeClient {
       ownerConnected,
       pluginConnected: this.pluginAlive,
       pendingRequests: this.pending.size,
-      lastPluginStatus: this.lastPluginStatus
+      lastPluginStatus: this.lastPluginStatus,
+      lastError: this.lastError
     };
   }
 
@@ -78,20 +83,21 @@ export class BridgeClient {
     }
 
     const id = this.nextId();
-    const payload = { id, command, params };
+    const payload = { id, command, params, timeoutMs };
 
     return new Promise<unknown>((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const deadline = new Deadline(timeoutMs, (message) => {
         this.pending.delete(id);
-        reject(new Error(`Timed out waiting for Figma plugin response to ${command}.`));
-      }, timeoutMs);
+        this.noteError(command, "timeout", message);
+        reject(new Error(message));
+      }, command);
 
-      this.pending.set(id, { command, resolve, reject, timeout });
+      this.pending.set(id, { command, resolve, reject, deadline });
 
       try {
         this.socket?.send(JSON.stringify(payload));
       } catch (error) {
-        clearTimeout(timeout);
+        deadline.clear();
         this.pending.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -188,21 +194,35 @@ export class BridgeClient {
       return;
     }
 
+    if (message.type === "progress") {
+      if (message.requestId) this.pending.get(message.requestId)?.deadline.touch(message as ProgressMessage);
+      return;
+    }
+
     if (!message.id) return;
 
     const pending = this.pending.get(message.id);
     if (!pending) return;
 
-    clearTimeout(pending.timeout);
+    pending.deadline.clear();
     this.pending.delete(message.id);
 
     if (message.ok) pending.resolve(message.result);
-    else pending.reject(new Error(message.error || `${pending.command} failed in Figma plugin.`));
+    else {
+      const error = message.error || `${pending.command} failed in Figma plugin.`;
+      this.noteError(pending.command, "plugin_error", error);
+      pending.reject(new Error(error));
+    }
+  }
+
+  private noteError(command: string, kind: LastError["kind"], message: string) {
+    this.lastError = { at: new Date().toISOString(), command, kind, message };
   }
 
   private rejectAllPending(reason: string) {
     for (const [, pending] of this.pending) {
-      clearTimeout(pending.timeout);
+      pending.deadline.clear();
+      this.noteError(pending.command, "disconnected", reason);
       pending.reject(new Error(reason));
     }
     this.pending.clear();

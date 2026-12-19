@@ -6,6 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { AutoBridge } from "./auto-bridge.js";
+import { effectiveTimeoutMs } from "./waiting.js";
 import { normalizeNodeId, ScreenEntry, ScreenRegistryStore } from "./registry.js";
 
 const port = Number(process.env.FIGMA_MCP_PORT || 18765);
@@ -60,7 +61,7 @@ function registerTool(
 function registerBridgeTool(spec: ToolSpec) {
   registerTool(spec.name, spec.description, spec.inputSchema || {}, async (args) => {
     const params = await prepareBridgeArgs(args, spec.screenTarget || "none");
-    return bridge.request(spec.command, params, spec.timeoutMs || 30000);
+    return bridge.request(spec.command, params, effectiveTimeoutMs(spec.timeoutMs));
   });
 }
 
@@ -117,7 +118,15 @@ const pageSelector = {
   pageName: z.string().optional(),
   name: z.string().optional()
 };
-const searchScope = z.enum(["page", "document"]).optional().describe("Without nodeId: \"page\" (default) searches the current page, \"document\" loads and searches every page.");
+const searchScope = z.enum(["page", "document"]).optional().describe("Without nodeId: \"page\" (default) searches the current page, \"document\" loads and searches the pages one at a time. A document search that hits its time budget or limit returns what it found with truncated: true and lists searchedPages and skippedPages.");
+const documentSearch = {
+  pageIds: z.array(z.string()).optional().describe("Search only these pages (implies a page-by-page search)."),
+  timeBudgetMs: z.number().int().min(1000).max(600000).optional().describe("Page-by-page search: start no new page after this long (default 40000); the result is then partial."),
+  skipInvisibleInstanceChildren: z.boolean().optional().describe("Skip hidden layers inside instances while searching (faster on large files).")
+};
+const pageHint = {
+  pageId: z.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
+};
 const designSystemType = z.enum(["component", "paintStyle", "textStyle", "effectStyle", "gridStyle", "variable", "font", "page"]);
 const diagramNode = z.object({
   id: z.string(),
@@ -148,19 +157,19 @@ const bridgeTools: ToolSpec[] = [
   { name: "figma_get_metadata", command: "get_metadata", description: "Get Figma file metadata, page list, current page, and selection count." },
   { name: "figma_get_pages", command: "get_pages", description: "List pages in the Figma document." },
   { name: "figma_get_selection", command: "get_selection", description: "Get the current Figma selection." },
-  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: z.string(), depth: z.number().int().min(0).max(6).optional() } },
-  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table.", inputSchema: { nodeIds: z.array(z.string()), depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional() } },
-  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds (and no nodeId) returns one tree per id. Same fields as figma_get_node.", inputSchema: { ...nodeSelector, depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or a node.", inputSchema: { query: z.string().optional(), ...nodeSelector, scope: searchScope, types: z.array(z.string()).optional(), limit: z.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, types: z.array(z.string()), limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
+  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: z.string(), depth: z.number().int().min(0).max(6).optional(), ...pageHint }, timeoutMs: 120000 },
+  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table.", inputSchema: { nodeIds: z.array(z.string()), depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 120000 },
+  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds (and no nodeId) returns one tree per id. Same fields as figma_get_node.", inputSchema: { ...nodeSelector, depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
+  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or a node.", inputSchema: { query: z.string().optional(), ...nodeSelector, scope: searchScope, ...documentSearch, types: z.array(z.string()).optional(), limit: z.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 60000 },
+  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
+  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, types: z.array(z.string()), limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
   { name: "figma_get_reactions", command: "get_reactions", description: "Get prototype reactions for a node.", inputSchema: { nodeId: z.string() } },
   { name: "figma_get_viewport", command: "get_viewport", description: "Get the current Figma viewport center and zoom." },
-  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or a node.", inputSchema: { nodeId: z.string().optional(), scope: searchScope, includeAvailable: z.boolean().optional() }, timeoutMs: 60000 },
+  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or a node.", inputSchema: { nodeId: z.string().optional(), scope: searchScope, ...documentSearch, includeAvailable: z.boolean().optional() }, timeoutMs: 60000 },
   { name: "figma_get_styles", command: "get_styles", description: "List local paint, text, effect, and grid styles." },
   { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List local variable collections and variables. With nodeId, instead lists every variable bound under that node, including library (remote) variables.", inputSchema: { nodeId: z.string().optional() }, timeoutMs: 60000 },
   { name: "figma_get_local_components", command: "get_local_components", description: "List components defined in this Figma file (all pages). Variants are grouped under their component set, with property definitions.", timeoutMs: 60000 },
-  { name: "figma_get_annotations", command: "get_annotations", description: "List plugin-data annotations under a node, the current page, or the whole document.", inputSchema: { nodeId: z.string().optional(), scope: searchScope }, timeoutMs: 60000 },
+  { name: "figma_get_annotations", command: "get_annotations", description: "List plugin-data annotations under a node, the current page, or the whole document.", inputSchema: { nodeId: z.string().optional(), scope: searchScope, ...documentSearch }, timeoutMs: 60000 },
   { name: "figma_export_tokens", command: "export_tokens", description: "Export local styles and variables as design tokens." },
   { name: "figma_get_libraries", command: "get_libraries", description: "Get local components, styles, variables, fonts, pages, and file metadata.", inputSchema: { nodeId: z.string().optional(), includeAvailableFonts: z.boolean().optional() }, timeoutMs: 60000 },
   { name: "figma_search_design_system", command: "search_design_system", description: "Search local components, styles, variables, fonts, and pages.", inputSchema: { query: z.string().optional(), types: z.array(designSystemType).optional(), limit: z.number().int().min(1).max(500).optional() }, timeoutMs: 60000 },
@@ -214,6 +223,7 @@ const bridgeTools: ToolSpec[] = [
   { name: "figma_delete_variable", command: "delete_variable", description: "Delete a local variable.", inputSchema: { variableId: z.string().optional(), variableName: z.string().optional() } },
 
   { name: "figma_navigate_to_page", command: "navigate_to_page", description: "Set the current Figma page.", inputSchema: pageSelector },
+  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Figma gives each page load about 10 s; very large pages are retried. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 120000 },
   { name: "figma_add_page", command: "add_page", description: "Add a Figma page.", inputSchema: { name: z.string().optional(), setCurrent: z.boolean().optional() } },
   { name: "figma_delete_page", command: "delete_page", description: "Delete a Figma page.", inputSchema: pageSelector },
   { name: "figma_rename_page", command: "rename_page", description: "Rename a Figma page.", inputSchema: { ...pageSelector, newName: z.string() } },
@@ -225,7 +235,7 @@ const bridgeTools: ToolSpec[] = [
   { name: "figma_set_reactions", command: "set_reactions", description: "Set prototype reactions on a node.", inputSchema: { nodeId: z.string(), reactions: z.array(z.record(z.unknown())).optional() } },
   { name: "figma_remove_reactions", command: "remove_reactions", description: "Remove prototype reactions from a node.", inputSchema: { nodeId: z.string() } },
 
-  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64.", inputSchema: { ...nodeSelector, format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional() }, screenTarget: "node", timeoutMs: 120000 },
+  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64.", inputSchema: { ...nodeSelector, format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
   { name: "figma_generate_diagram", command: "generate_diagram", description: "Create a structured diagram frame with boxes and connector lines.", inputSchema: { ...parentSelector, name: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), backgroundColor: color, nodes: z.array(diagramNode).min(1), edges: z.array(diagramEdge).optional() }, screenTarget: "parent", timeoutMs: 120000 },
   { name: "figma_generate_screen", command: "generate_screen", description: "Create a structured app screen from JSON elements.", inputSchema: { ...parentSelector, name: z.string(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), backgroundColor: color, elements: z.array(screenElement).min(1) }, screenTarget: "parent", timeoutMs: 120000 }
 ];

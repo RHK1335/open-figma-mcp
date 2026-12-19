@@ -24740,6 +24740,70 @@ var import_subprotocol = __toESM(require_subprotocol(), 1);
 var import_websocket = __toESM(require_websocket(), 1);
 var import_websocket_server = __toESM(require_websocket_server(), 1);
 
+// server/src/waiting.ts
+var DEFAULT_MAX_WAIT_MS = 10 * 60 * 1e3;
+function envMs(name) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : void 0;
+}
+function effectiveTimeoutMs(toolTimeoutMs) {
+  return Math.max(toolTimeoutMs || 3e4, envMs("OPEN_FIGMA_MCP_TIMEOUT_MS") ?? 0);
+}
+function maxWaitMs(timeoutMs) {
+  return Math.max(envMs("OPEN_FIGMA_MCP_MAX_WAIT_MS") ?? DEFAULT_MAX_WAIT_MS, timeoutMs);
+}
+function describeActivity(activity) {
+  if (!activity?.stage) return "";
+  const page = activity.pageId ? ` page "${activity.pageName ?? "?"}" (${activity.pageId})` : "";
+  const node = activity.nodeId ? ` node ${activity.nodeId}` : "";
+  const attempt = activity.attempt && activity.attempt > 1 ? `, attempt ${activity.attempt}` : "";
+  return `${activity.stage}${page}${node}${attempt}`;
+}
+function timeoutMessage(command, waitedMs, silentMs, last, capped) {
+  const seconds = (ms) => `${Math.round(ms / 1e3)} s`;
+  const doing = describeActivity(last?.activity);
+  if (capped) {
+    return `Gave up on ${command} after ${seconds(waitedMs)} (the most the bridge waits; OPEN_FIGMA_MCP_MAX_WAIT_MS). The plugin was still working${doing ? `: ${doing}` : ""}. Narrow the request (a nodeId, pageIds or a smaller limit) and retry.`;
+  }
+  if (last) {
+    return `The Figma plugin stopped reporting progress on ${command}: nothing for ${seconds(silentMs)} (${seconds(waitedMs)} in total). Last activity: ${doing || "running"}. The plugin may be stuck on a very large page; open that page in Figma and retry.`;
+  }
+  return `Timed out waiting ${seconds(waitedMs)} for the Figma plugin to answer ${command}. The plugin is connected but sent nothing back. It may be busy with a large page or document (an older plugin build sends no progress); open the page in Figma, reload the plugin, or set OPEN_FIGMA_MCP_TIMEOUT_MS higher.`;
+}
+var Deadline = class {
+  constructor(timeoutMs, onTimeout, command, maxMs = maxWaitMs(timeoutMs)) {
+    this.timeoutMs = timeoutMs;
+    this.onTimeout = onTimeout;
+    this.command = command;
+    this.maxMs = maxMs;
+    this.arm();
+  }
+  timer = null;
+  startedAt = Date.now();
+  lastTouch = Date.now();
+  last = null;
+  touch(progress) {
+    this.last = progress;
+    this.lastTouch = Date.now();
+    this.arm();
+  }
+  clear() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+  arm() {
+    this.clear();
+    const elapsed = Date.now() - this.startedAt;
+    const untilCap = this.maxMs - elapsed;
+    const capped = untilCap <= this.timeoutMs;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      const now = Date.now();
+      this.onTimeout(timeoutMessage(this.command, now - this.startedAt, now - this.lastTouch, this.last, capped));
+    }, Math.max(0, Math.min(this.timeoutMs, untilCap)));
+  }
+};
+
 // server/src/bridge.ts
 var FigmaBridge = class _FigmaBridge {
   constructor(port2, host) {
@@ -24785,6 +24849,7 @@ var FigmaBridge = class _FigmaBridge {
   counter = 0;
   peerCounter = 0;
   lastPluginStatus = null;
+  lastError = null;
   static create(port2, host = "127.0.0.1") {
     return new Promise((resolve, reject) => {
       const bridge2 = new _FigmaBridge(port2, host);
@@ -24813,7 +24878,8 @@ var FigmaBridge = class _FigmaBridge {
       pluginConnected,
       peers: this.peers.size,
       pendingRequests: this.ownPending.size + this.routedPending.size,
-      lastPluginStatus: this.lastPluginStatus
+      lastPluginStatus: this.lastPluginStatus,
+      lastError: this.lastError
     };
   }
   request(command, params = {}, timeoutMs = 3e4) {
@@ -24823,15 +24889,16 @@ var FigmaBridge = class _FigmaBridge {
     const id = this.nextId();
     const payload = { id, command, params };
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const deadline = new Deadline(timeoutMs, (message) => {
         this.ownPending.delete(id);
-        reject(new Error(`Timed out waiting for Figma plugin response to ${command}.`));
-      }, timeoutMs);
-      this.ownPending.set(id, { command, resolve, reject, timeout });
+        this.noteError(command, "timeout", message);
+        reject(new Error(message));
+      }, command);
+      this.ownPending.set(id, { command, resolve, reject, deadline });
       try {
         this.plugin?.send(JSON.stringify(payload));
       } catch (error2) {
-        clearTimeout(timeout);
+        deadline.clear();
         this.ownPending.delete(id);
         reject(error2 instanceof Error ? error2 : new Error(String(error2)));
       }
@@ -24930,7 +24997,7 @@ var FigmaBridge = class _FigmaBridge {
     for (const internalId of peer.routedIds) {
       const routed = this.routedPending.get(internalId);
       if (routed) {
-        clearTimeout(routed.timeout);
+        routed.deadline.clear();
         this.routedPending.delete(internalId);
       }
     }
@@ -24953,18 +25020,27 @@ var FigmaBridge = class _FigmaBridge {
       this.broadcastToPeers({ type: "plugin_status", payload: this.lastPluginStatus });
       return;
     }
+    if (message.type === "progress") {
+      this.handleProgress(message);
+      return;
+    }
     if (!message.id) return;
     const ownPending = this.ownPending.get(message.id);
     if (ownPending) {
-      clearTimeout(ownPending.timeout);
+      ownPending.deadline.clear();
       this.ownPending.delete(message.id);
       if (message.ok) ownPending.resolve(message.result);
-      else ownPending.reject(new Error(message.error || `${ownPending.command} failed in Figma plugin.`));
+      else {
+        const error2 = message.error || `${ownPending.command} failed in Figma plugin.`;
+        this.noteError(ownPending.command, "plugin_error", error2);
+        ownPending.reject(new Error(error2));
+      }
       return;
     }
     const routed = this.routedPending.get(message.id);
     if (routed) {
-      clearTimeout(routed.timeout);
+      routed.deadline.clear();
+      if (!message.ok) this.noteError(routed.command, "plugin_error", message.error || `${routed.command} failed in Figma plugin.`);
       this.routedPending.delete(message.id);
       const peer = this.peers.get(routed.peerId);
       if (peer) {
@@ -24984,6 +25060,26 @@ var FigmaBridge = class _FigmaBridge {
       }
     }
   }
+  /** Plugin heartbeat for a running request: restart its timer and pass it on to the peer that asked. */
+  handleProgress(progress) {
+    if (!progress.requestId) return;
+    const own = this.ownPending.get(progress.requestId);
+    if (own) {
+      own.deadline.touch(progress);
+      return;
+    }
+    const routed = this.routedPending.get(progress.requestId);
+    if (!routed) return;
+    routed.deadline.touch(progress);
+    const peer = this.peers.get(routed.peerId);
+    try {
+      peer?.socket.send(JSON.stringify({ ...progress, requestId: routed.originalId }));
+    } catch {
+    }
+  }
+  noteError(command, kind, message) {
+    this.lastError = { at: (/* @__PURE__ */ new Date()).toISOString(), command, kind, message };
+  }
   handlePeerMessage(peerId, message) {
     if (message.type === "register") return;
     if (!message.command || !message.id) return;
@@ -24999,27 +25095,25 @@ var FigmaBridge = class _FigmaBridge {
       return;
     }
     const internalId = this.nextId();
-    const timeout = setTimeout(() => {
+    const peerTimeout = Number(message.timeoutMs);
+    const timeoutMs = Math.max(12e4, Number.isFinite(peerTimeout) ? peerTimeout + 5e3 : 0);
+    const command = message.command;
+    const deadline = new Deadline(timeoutMs, (error2) => {
       const routed = this.routedPending.get(internalId);
       if (!routed) return;
       this.routedPending.delete(internalId);
+      this.noteError(command, "timeout", error2);
       const peer2 = this.peers.get(routed.peerId);
       peer2?.routedIds.delete(internalId);
-      peer2?.socket.send(
-        JSON.stringify({
-          id: routed.originalId,
-          ok: false,
-          error: `Timed out waiting for Figma plugin response to ${routed.command}.`
-        })
-      );
-    }, 12e4);
-    this.routedPending.set(internalId, { peerId, originalId: message.id, command: message.command, timeout });
+      peer2?.socket.send(JSON.stringify({ id: routed.originalId, ok: false, error: error2 }));
+    }, command, maxWaitMs(timeoutMs) + 5e3);
+    this.routedPending.set(internalId, { peerId, originalId: message.id, command, deadline });
     const peer = this.peers.get(peerId);
     peer?.routedIds.add(internalId);
     try {
       this.plugin.send(JSON.stringify({ id: internalId, command: message.command, params: message.params || {} }));
     } catch (err) {
-      clearTimeout(timeout);
+      deadline.clear();
       this.routedPending.delete(internalId);
       peer?.routedIds.delete(internalId);
       peer?.socket.send(
@@ -25040,14 +25134,15 @@ var FigmaBridge = class _FigmaBridge {
   }
   rejectAllOwnPending(reason) {
     for (const [, pending] of this.ownPending) {
-      clearTimeout(pending.timeout);
+      pending.deadline.clear();
+      this.noteError(pending.command, "disconnected", reason);
       pending.reject(new Error(reason));
     }
     this.ownPending.clear();
   }
   rejectAllRoutedPending(reason) {
     for (const [internalId, routed] of this.routedPending) {
-      clearTimeout(routed.timeout);
+      routed.deadline.clear();
       const peer = this.peers.get(routed.peerId);
       peer?.routedIds.delete(internalId);
       peer?.socket.send(
@@ -25082,6 +25177,7 @@ var BridgeClient = class {
   connectedOnce = false;
   pluginAlive = false;
   lastPluginStatus = null;
+  lastError = null;
   connectionPromise;
   connectResolve;
   connectReject;
@@ -25097,7 +25193,8 @@ var BridgeClient = class {
       ownerConnected,
       pluginConnected: this.pluginAlive,
       pendingRequests: this.pending.size,
-      lastPluginStatus: this.lastPluginStatus
+      lastPluginStatus: this.lastPluginStatus,
+      lastError: this.lastError
     };
   }
   async request(command, params = {}, timeoutMs = 3e4) {
@@ -25106,17 +25203,18 @@ var BridgeClient = class {
       throw new Error("Open Figma MCP bridge owner is not reachable.");
     }
     const id = this.nextId();
-    const payload = { id, command, params };
+    const payload = { id, command, params, timeoutMs };
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
+      const deadline = new Deadline(timeoutMs, (message) => {
         this.pending.delete(id);
-        reject(new Error(`Timed out waiting for Figma plugin response to ${command}.`));
-      }, timeoutMs);
-      this.pending.set(id, { command, resolve, reject, timeout });
+        this.noteError(command, "timeout", message);
+        reject(new Error(message));
+      }, command);
+      this.pending.set(id, { command, resolve, reject, deadline });
       try {
         this.socket?.send(JSON.stringify(payload));
       } catch (error2) {
-        clearTimeout(timeout);
+        deadline.clear();
         this.pending.delete(id);
         reject(error2 instanceof Error ? error2 : new Error(String(error2)));
       }
@@ -25201,17 +25299,29 @@ var BridgeClient = class {
       this.pluginAlive = false;
       return;
     }
+    if (message.type === "progress") {
+      if (message.requestId) this.pending.get(message.requestId)?.deadline.touch(message);
+      return;
+    }
     if (!message.id) return;
     const pending = this.pending.get(message.id);
     if (!pending) return;
-    clearTimeout(pending.timeout);
+    pending.deadline.clear();
     this.pending.delete(message.id);
     if (message.ok) pending.resolve(message.result);
-    else pending.reject(new Error(message.error || `${pending.command} failed in Figma plugin.`));
+    else {
+      const error2 = message.error || `${pending.command} failed in Figma plugin.`;
+      this.noteError(pending.command, "plugin_error", error2);
+      pending.reject(new Error(error2));
+    }
+  }
+  noteError(command, kind, message) {
+    this.lastError = { at: (/* @__PURE__ */ new Date()).toISOString(), command, kind, message };
   }
   rejectAllPending(reason) {
     for (const [, pending] of this.pending) {
-      clearTimeout(pending.timeout);
+      pending.deadline.clear();
+      this.noteError(pending.command, "disconnected", reason);
       pending.reject(new Error(reason));
     }
     this.pending.clear();
@@ -25359,7 +25469,7 @@ function registerTool(name, description, inputSchema, handler) {
 function registerBridgeTool(spec) {
   registerTool(spec.name, spec.description, spec.inputSchema || {}, async (args) => {
     const params = await prepareBridgeArgs(args, spec.screenTarget || "none");
-    return bridge.request(spec.command, params, spec.timeoutMs || 3e4);
+    return bridge.request(spec.command, params, effectiveTimeoutMs(spec.timeoutMs));
   });
 }
 async function prepareBridgeArgs(args, screenTarget) {
@@ -25411,7 +25521,15 @@ var pageSelector = {
   pageName: external_exports.string().optional(),
   name: external_exports.string().optional()
 };
-var searchScope = external_exports.enum(["page", "document"]).optional().describe('Without nodeId: "page" (default) searches the current page, "document" loads and searches every page.');
+var searchScope = external_exports.enum(["page", "document"]).optional().describe('Without nodeId: "page" (default) searches the current page, "document" loads and searches the pages one at a time. A document search that hits its time budget or limit returns what it found with truncated: true and lists searchedPages and skippedPages.');
+var documentSearch = {
+  pageIds: external_exports.array(external_exports.string()).optional().describe("Search only these pages (implies a page-by-page search)."),
+  timeBudgetMs: external_exports.number().int().min(1e3).max(6e5).optional().describe("Page-by-page search: start no new page after this long (default 40000); the result is then partial."),
+  skipInvisibleInstanceChildren: external_exports.boolean().optional().describe("Skip hidden layers inside instances while searching (faster on large files).")
+};
+var pageHint = {
+  pageId: external_exports.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
+};
 var designSystemType = external_exports.enum(["component", "paintStyle", "textStyle", "effectStyle", "gridStyle", "variable", "font", "page"]);
 var diagramNode = external_exports.object({
   id: external_exports.string(),
@@ -25440,19 +25558,19 @@ var bridgeTools = [
   { name: "figma_get_metadata", command: "get_metadata", description: "Get Figma file metadata, page list, current page, and selection count." },
   { name: "figma_get_pages", command: "get_pages", description: "List pages in the Figma document." },
   { name: "figma_get_selection", command: "get_selection", description: "Get the current Figma selection." },
-  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: external_exports.string(), depth: external_exports.number().int().min(0).max(6).optional() } },
-  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table.", inputSchema: { nodeIds: external_exports.array(external_exports.string()), depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional() } },
-  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds (and no nodeId) returns one tree per id. Same fields as figma_get_node.", inputSchema: { ...nodeSelector, depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional() }, screenTarget: "node", timeoutMs: 6e4 },
-  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or a node.", inputSchema: { query: external_exports.string().optional(), ...nodeSelector, scope: searchScope, types: external_exports.array(external_exports.string()).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 6e4 },
-  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
-  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, types: external_exports.array(external_exports.string()), limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: external_exports.string(), depth: external_exports.number().int().min(0).max(6).optional(), ...pageHint }, timeoutMs: 12e4 },
+  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table.", inputSchema: { nodeIds: external_exports.array(external_exports.string()), depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 12e4 },
+  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds (and no nodeId) returns one tree per id. Same fields as figma_get_node.", inputSchema: { ...nodeSelector, depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 12e4 },
+  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or a node.", inputSchema: { query: external_exports.string().optional(), ...nodeSelector, scope: searchScope, ...documentSearch, types: external_exports.array(external_exports.string()).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, types: external_exports.array(external_exports.string()), limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
   { name: "figma_get_reactions", command: "get_reactions", description: "Get prototype reactions for a node.", inputSchema: { nodeId: external_exports.string() } },
   { name: "figma_get_viewport", command: "get_viewport", description: "Get the current Figma viewport center and zoom." },
-  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or a node.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope, includeAvailable: external_exports.boolean().optional() }, timeoutMs: 6e4 },
+  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or a node.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope, ...documentSearch, includeAvailable: external_exports.boolean().optional() }, timeoutMs: 6e4 },
   { name: "figma_get_styles", command: "get_styles", description: "List local paint, text, effect, and grid styles." },
   { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List local variable collections and variables. With nodeId, instead lists every variable bound under that node, including library (remote) variables.", inputSchema: { nodeId: external_exports.string().optional() }, timeoutMs: 6e4 },
   { name: "figma_get_local_components", command: "get_local_components", description: "List components defined in this Figma file (all pages). Variants are grouped under their component set, with property definitions.", timeoutMs: 6e4 },
-  { name: "figma_get_annotations", command: "get_annotations", description: "List plugin-data annotations under a node, the current page, or the whole document.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope }, timeoutMs: 6e4 },
+  { name: "figma_get_annotations", command: "get_annotations", description: "List plugin-data annotations under a node, the current page, or the whole document.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope, ...documentSearch }, timeoutMs: 6e4 },
   { name: "figma_export_tokens", command: "export_tokens", description: "Export local styles and variables as design tokens." },
   { name: "figma_get_libraries", command: "get_libraries", description: "Get local components, styles, variables, fonts, pages, and file metadata.", inputSchema: { nodeId: external_exports.string().optional(), includeAvailableFonts: external_exports.boolean().optional() }, timeoutMs: 6e4 },
   { name: "figma_search_design_system", command: "search_design_system", description: "Search local components, styles, variables, fonts, and pages.", inputSchema: { query: external_exports.string().optional(), types: external_exports.array(designSystemType).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, timeoutMs: 6e4 },
@@ -25502,6 +25620,7 @@ var bridgeTools = [
   { name: "figma_set_variable_value", command: "set_variable_value", description: "Set a local variable value for a mode.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), collectionId: external_exports.string().optional(), modeId: external_exports.string().optional(), modeName: external_exports.string().optional(), value: external_exports.unknown() } },
   { name: "figma_delete_variable", command: "delete_variable", description: "Delete a local variable.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional() } },
   { name: "figma_navigate_to_page", command: "navigate_to_page", description: "Set the current Figma page.", inputSchema: pageSelector },
+  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Figma gives each page load about 10 s; very large pages are retried. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 12e4 },
   { name: "figma_add_page", command: "add_page", description: "Add a Figma page.", inputSchema: { name: external_exports.string().optional(), setCurrent: external_exports.boolean().optional() } },
   { name: "figma_delete_page", command: "delete_page", description: "Delete a Figma page.", inputSchema: pageSelector },
   { name: "figma_rename_page", command: "rename_page", description: "Rename a Figma page.", inputSchema: { ...pageSelector, newName: external_exports.string() } },
@@ -25512,7 +25631,7 @@ var bridgeTools = [
   { name: "figma_detach_instance", command: "detach_instance", description: "Detach an instance.", inputSchema: { nodeId: external_exports.string().optional(), instanceId: external_exports.string().optional() } },
   { name: "figma_set_reactions", command: "set_reactions", description: "Set prototype reactions on a node.", inputSchema: { nodeId: external_exports.string(), reactions: external_exports.array(external_exports.record(external_exports.unknown())).optional() } },
   { name: "figma_remove_reactions", command: "remove_reactions", description: "Remove prototype reactions from a node.", inputSchema: { nodeId: external_exports.string() } },
-  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64.", inputSchema: { ...nodeSelector, format: external_exports.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: external_exports.number().optional() }, screenTarget: "node", timeoutMs: 12e4 },
+  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64.", inputSchema: { ...nodeSelector, format: external_exports.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: external_exports.number().optional(), ...pageHint }, screenTarget: "node", timeoutMs: 12e4 },
   { name: "figma_generate_diagram", command: "generate_diagram", description: "Create a structured diagram frame with boxes and connector lines.", inputSchema: { ...parentSelector, name: external_exports.string().optional(), x: external_exports.number().optional(), y: external_exports.number().optional(), width: external_exports.number().optional(), height: external_exports.number().optional(), backgroundColor: color, nodes: external_exports.array(diagramNode).min(1), edges: external_exports.array(diagramEdge).optional() }, screenTarget: "parent", timeoutMs: 12e4 },
   { name: "figma_generate_screen", command: "generate_screen", description: "Create a structured app screen from JSON elements.", inputSchema: { ...parentSelector, name: external_exports.string(), x: external_exports.number().optional(), y: external_exports.number().optional(), width: external_exports.number().optional(), height: external_exports.number().optional(), backgroundColor: color, elements: external_exports.array(screenElement).min(1) }, screenTarget: "parent", timeoutMs: 12e4 }
 ];
