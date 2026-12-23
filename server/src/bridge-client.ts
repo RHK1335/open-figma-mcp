@@ -77,7 +77,7 @@ export class BridgeClient {
   }
 
   async request(command: string, params: Record<string, unknown> = {}, timeoutMs = 30000) {
-    await this.connectionPromise;
+    await this.waitForConnection(timeoutMs);
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
       throw new Error("Open Figma MCP bridge owner is not reachable.");
     }
@@ -102,6 +102,23 @@ export class BridgeClient {
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
+  }
+
+  /** The first connection can hang when something other than this server holds the port. */
+  private async waitForConnection(timeoutMs: number) {
+    if (this.connectedOnce) return;
+    const waitMs = Math.min(timeoutMs, 10000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(
+        `No open-figma-mcp bridge answered on ${this.host}:${this.port} within ${Math.round(waitMs / 1000)} s. Another program may be using the port; set FIGMA_MCP_PORT.`
+      )), waitMs);
+    });
+    try {
+      await Promise.race([this.connectionPromise, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   close() {
@@ -148,6 +165,7 @@ export class BridgeClient {
     ws.on("close", () => {
       this.socket = null;
       this.pluginAlive = false;
+      this.lastPluginStatus = null;
       this.rejectAllPending("Bridge owner connection closed.");
       if (this.disposed) return;
       const retry = () => {
@@ -191,6 +209,7 @@ export class BridgeClient {
 
     if (message.type === "plugin_disconnected") {
       this.pluginAlive = false;
+      this.lastPluginStatus = null;
       return;
     }
 

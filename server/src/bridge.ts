@@ -49,11 +49,26 @@ type PluginMessage = {
   timeoutMs?: number;
 };
 
+/** Close code for a plugin window that lost the bridge to a newer one; ui.html does not reconnect on it. */
+export const PLUGIN_REPLACED = 4001;
+
+const REPLACED_MESSAGE = "The Figma plugin was opened in another file (or reopened) and that window took over the bridge. Check figma_status for the connected file, then retry.";
+
+/**
+ * Who may connect. Browsers always send an Origin header and page scripts cannot change it:
+ * - no Origin: a local program (another MCP server joining as a peer).
+ * - "null" (Figma plugin windows) or figma.com: the plugin.
+ * - anything else: a web page the user happens to have open.
+ */
+export function isAllowedOrigin(origin: string | undefined) {
+  return origin === undefined || origin === "null" || origin === "https://www.figma.com";
+}
+
 export class FigmaBridge {
   private readonly httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
-        "access-control-allow-origin": "*",
+        "access-control-allow-origin": "null",
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "*"
       });
@@ -63,7 +78,7 @@ export class FigmaBridge {
 
     if (req.url === "/health") {
       res.writeHead(200, {
-        "access-control-allow-origin": "*",
+        "access-control-allow-origin": "null",
         "content-type": "application/json"
       });
       res.end(JSON.stringify({ ok: true, service: "open-figma-mcp", mode: "owner", peers: this.peers.size, plugin: this.plugin?.readyState === WebSocket.OPEN }));
@@ -89,10 +104,15 @@ export class FigmaBridge {
   ) {
     this.wss = new WebSocketServer({
       server: this.httpServer,
-      maxPayload: 100 * 1024 * 1024
+      maxPayload: 100 * 1024 * 1024,
+      verifyClient: ({ origin, req }) => {
+        const allowed = isAllowedOrigin(req.headers.origin ?? origin);
+        if (!allowed) console.error(`[open-figma-mcp] refused a connection from ${req.headers.origin ?? origin}`);
+        return allowed;
+      }
     });
 
-    this.wss.on("connection", (socket) => this.handleConnection(socket));
+    this.wss.on("connection", (socket, req) => this.handleConnection(socket, req.headers.origin !== undefined));
     this.wss.on("error", (err) => {
       const code = (err as Error & { code?: string }).code;
       if (code === "EADDRINUSE") return;
@@ -173,9 +193,13 @@ export class FigmaBridge {
     this.httpServer.close();
   }
 
-  private handleConnection(socket: WebSocketConnection) {
+  /** @param fromBrowser The connection has an Origin header: it can be the plugin, never a peer that sends commands. */
+  private handleConnection(socket: WebSocketConnection, fromBrowser: boolean) {
     let role: "plugin" | "mcp_peer" | "unknown" = "unknown";
     let peerId: string | null = null;
+
+    // Without a listener, a broken frame or an oversized message would be an uncaught exception.
+    socket.on("error", (err) => console.error("[open-figma-mcp] socket error:", err.message));
 
     socket.on("message", (raw) => {
       const text = raw.toString();
@@ -187,6 +211,11 @@ export class FigmaBridge {
       }
 
       if (role === "unknown") {
+        if (fromBrowser && (message.role === "mcp_peer" || message.command)) {
+          console.error("[open-figma-mcp] refused commands from a browser connection");
+          socket.close(1008, "only the Figma plugin may connect from a browser");
+          return;
+        }
         if (message.type === "register" && (message.role === "plugin" || message.role === "mcp_peer")) {
           role = message.role;
           if (role === "plugin") this.attachPlugin(socket);
@@ -205,7 +234,7 @@ export class FigmaBridge {
       }
 
       if (role === "plugin") {
-        this.handlePluginMessage(message);
+        if (this.plugin === socket) this.handlePluginMessage(message);
       } else if (role === "mcp_peer" && peerId) {
         this.handlePeerMessage(peerId, message);
       }
@@ -214,6 +243,7 @@ export class FigmaBridge {
     socket.on("close", () => {
       if (role === "plugin" && this.plugin === socket) {
         this.plugin = null;
+        this.lastPluginStatus = null;
         console.error("[open-figma-mcp] Figma plugin disconnected");
         this.rejectAllOwnPending("Figma plugin disconnected.");
         this.rejectAllRoutedPending("Figma plugin disconnected.");
@@ -227,7 +257,13 @@ export class FigmaBridge {
   private attachPlugin(socket: WebSocketConnection) {
     if (this.plugin && this.plugin !== socket && this.plugin.readyState === WebSocket.OPEN) {
       console.error("[open-figma-mcp] replacing existing Figma plugin connection");
-      this.plugin.close(1000, "replaced by newer Figma plugin connection");
+      const replaced = this.plugin;
+      this.plugin = null;
+      this.lastPluginStatus = null;
+      // The answers can no longer arrive: say so now instead of letting the requests time out.
+      this.rejectAllOwnPending(REPLACED_MESSAGE);
+      this.rejectAllRoutedPending(REPLACED_MESSAGE);
+      replaced.close(PLUGIN_REPLACED, "replaced by newer Figma plugin connection");
     }
     this.plugin = socket;
     console.error(`[open-figma-mcp] Figma plugin connected on ws://${this.host}:${this.port}/ws`);

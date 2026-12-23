@@ -9,6 +9,7 @@ import {
   getLastLoadFailure,
   isFigmaLoadTimeout,
   loadTimeoutMessage,
+  recordLoadFailure,
   resetPageState,
   searchPages,
   withLoadRetry,
@@ -106,13 +107,22 @@ describe("withLoadRetry", () => {
   });
 });
 
+describe("withLoadRetry, hanging load", () => {
+  it("gives up when the budget ends, even in the middle of an attempt", async () => {
+    const startedAt = Date.now();
+    await assert.rejects(withLoadRetry(() => new Promise(() => {}), { budgetMs: 100 }), FigmaLoadTimeoutError);
+    assert.ok(Date.now() - startedAt < 1000);
+  });
+});
+
 describe("loadTimeoutMessage", () => {
-  it("names the page, says it is not a network problem and what to do", () => {
+  it("names the page, the possible causes and what to do", () => {
     const text = loadTimeoutMessage({ pageId: "2:4", pageName: "Products ✅" }, 5, 51000);
     assert.match(text, /Products ✅/);
     assert.match(text, /2:4/);
     assert.match(text, /5 attempts \(51 s\)/);
-    assert.match(text, /not a network problem/);
+    assert.match(text, /very large.*lost its connection/);
+    assert.doesNotMatch(text, /node id/);
     assert.doesNotMatch(text, /internet/i);
   });
 
@@ -120,6 +130,14 @@ describe("loadTimeoutMessage", () => {
     const text = loadTimeoutMessage({ nodeId: "1282:10358" }, 2, 20000);
     assert.match(text, /node 1282:10358/);
     assert.match(text, /figma_load_page/);
+    assert.match(text, /\(1\) the node id does not exist/);
+  });
+
+  it("puts the connection first once different pages fail in a row", () => {
+    recordLoadFailure({ pageId: "2:4", attempts: 1, elapsedMs: 1, error: "" });
+    assert.match(loadTimeoutMessage({ pageId: "2:4" }, 1, 1), /\(1\) the page is very large/);
+    recordLoadFailure({ pageId: "2:6", attempts: 1, elapsedMs: 1, error: "" });
+    assert.match(loadTimeoutMessage({ pageId: "2:6" }, 1, 1), /\(1\) Figma Desktop has lost its connection.*2 different pages/);
   });
 });
 
@@ -205,6 +223,14 @@ describe("searchPages", () => {
     assert.equal(report.reason, "limit");
     assert.deepEqual(report.skippedPages.map((p) => p.id), ["2:6"]);
     assert.equal(all[2].calls.findAll, 0);
+  });
+
+  it("is truncated when the last page has more matches than the limit", async () => {
+    const last = pages().slice(2);
+    const cut = await searchPages(last, () => ({ done: true, more: true }), { load: async () => {} });
+    assert.deepEqual([cut.truncated, cut.reason], [true, "limit"]);
+    const exact = await searchPages(last, () => ({ done: true, more: false }), { load: async () => {} });
+    assert.equal(exact.truncated, false);
   });
 
   it("returns a partial result once the time budget is spent", async () => {

@@ -261,14 +261,20 @@
           fetch(healthEndpoint).catch(() => {});
         };
 
-        ws.onclose = () => {
+        ws.onclose = (event) => {
           if (socket !== ws) return;
           socket = undefined;
+          if (event.code === 4001) {
+            // Another plugin window took over. Reconnecting would only take it back and forth.
+            setConnected(false, "Another file took over. Click Reconnect.");
+            return;
+          }
           setConnected(false, "Bridge closed. Retrying...");
           reconnectTimer = setTimeout(openSocket, 1500);
         };
 
         ws.onerror = () => {
+          if (socket !== ws) return;
           setConnected(false, "Bridge not running.");
         };
 
@@ -284,7 +290,8 @@
       }
 
       window.onmessage = (event) => {
-        const message = event.data.pluginMessage;
+        const message = event.data && event.data.pluginMessage;
+        if (!message) return;
         if (socket && socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify(message));
         }

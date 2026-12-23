@@ -26,6 +26,7 @@ declare module "node:path" {
     extname(value: string): string;
     isAbsolute(value: string): boolean;
     join(...parts: string[]): string;
+    relative(from: string, to: string): string;
     resolve(...parts: string[]): string;
     sep: string;
   };
@@ -36,6 +37,7 @@ declare module "node:http" {
   export type IncomingMessage = {
     method?: string;
     url?: string;
+    headers: { origin?: string };
   };
 
   export type ServerResponse = {
@@ -77,8 +79,14 @@ declare module "ws" {
   }
 
   export class WebSocketServer {
-    constructor(options: { host?: string; port?: number; server?: unknown; maxPayload?: number });
-    on(event: "connection", listener: (socket: WebSocketConnection) => void): void;
+    constructor(options: {
+      host?: string;
+      port?: number;
+      server?: unknown;
+      maxPayload?: number;
+      verifyClient?: (info: { origin?: string; req: { headers: { origin?: string } } }) => boolean;
+    });
+    on(event: "connection", listener: (socket: WebSocketConnection, req: { headers: { origin?: string } }) => void): void;
     on(event: "error", listener: (err: Error) => void): void;
     close(): void;
   }
@@ -89,5 +97,6 @@ declare module "ws" {
     close(code?: number, reason?: string): void;
     on(event: "message", listener: (raw: { toString(): string }) => void): void;
     on(event: "close", listener: () => void): void;
+    on(event: "error", listener: (err: Error) => void): void;
   };
 }

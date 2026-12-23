@@ -37,6 +37,7 @@ export type SerializeContext = {
   detail: DetailLevel;
   variables: Map<string, Promise<VariableInfo | null>>;
   collections: Map<string, Promise<any>>;
+  variableObjects: Map<string, Promise<any>>;
   styles: Map<string, Promise<StyleInfo | null>>;
   nodes: Map<string, Promise<any>>;
   mainComponents: Map<string, Promise<any>>;
@@ -55,6 +56,7 @@ export function createContext(detail: DetailLevel = "compact"): SerializeContext
     detail,
     variables: new Map(),
     collections: new Map(),
+    variableObjects: new Map(),
     styles: new Map(),
     nodes: new Map(),
     mainComponents: new Map(),
@@ -112,6 +114,10 @@ async function serializeNodeInner(node: any, depth: number, ctx: SerializeContex
 
   if (depth > 0 && Array.isArray(safe(() => n.children))) {
     out.children = await Promise.all(n.children.map((child: any) => serializeNodeInner(child, depth - 1, ctx, usage)));
+  } else if (depth <= 0) {
+    // Cut off by depth: without this, a node with children looks the same as an empty one.
+    const childCount = safe(() => n.children?.length);
+    if (typeof childCount === "number" && childCount > 0) out.childCount = childCount;
   }
   return out;
 }
@@ -595,7 +601,7 @@ async function nodeName(id: string, ctx: SerializeContext) {
 // ---------------------------------------------------------------------------
 // Variables
 
-function isAlias(value: any): value is { id: string } {
+function isAlias(value: any): value is { id: string; type?: string } {
   return !!value && typeof value === "object" && typeof value.id === "string" && (value.type === "VARIABLE_ALIAS" || value.type === undefined);
 }
 
@@ -747,6 +753,67 @@ export function collectBoundVariableIds(n: AnyNode, into: Set<string>) {
   }
 }
 
+/** Names of the variables bound to a style (same shape as a node's vars). */
+export async function describeStyleVars(style: AnyNode, ctx: SerializeContext) {
+  const usage: Usage = { variables: new Set(), styles: new Set() };
+  const vars = await collectVars({ boundVariables: safe(() => style.boundVariables), effects: safe(() => style.effects) }, ctx, usage);
+  if (vars?.paints) return vars;
+  const paints = safe(() => style.paints);
+  const names = Array.isArray(paints) ? await paintVars(paints, ctx, usage) : undefined;
+  return names ? { ...vars, paints: names } : vars;
+}
+
+const MAX_ALIAS_CHAIN = 10;
+
+/**
+ * The value a variable ends up with in each of its modes, by mode name: colors as hex, aliases
+ * followed to the end as { value, alias: [names] }. As in Figma, an alias into a collection
+ * without a mode of the same name uses that collection's default mode, reported as `mode`.
+ */
+export async function resolveVariableValues(variable: any, ctx: SerializeContext) {
+  const own = await lookupCollection(variable.variableCollectionId, ctx);
+  const out: Record<string, unknown> = {};
+  for (const [modeId, raw] of Object.entries<any>(safe(() => variable.valuesByMode) || {})) {
+    const modeName: string = own?.modes?.find((mode: any) => mode.modeId === modeId)?.name ?? modeId;
+    const alias: string[] = [];
+    let value = raw;
+    let usedMode: string | undefined;
+    let unresolved: string | undefined;
+    while (value?.type === "VARIABLE_ALIAS") {
+      const target = alias.length < MAX_ALIAS_CHAIN ? await lookupVariableObject(value.id, ctx) : null;
+      const collection = target && await lookupCollection(target.variableCollectionId, ctx);
+      if (!target || !collection) {
+        unresolved = value.id;
+        break;
+      }
+      alias.push(target.name);
+      const mode = collection.modes.find((item: any) => item.name === modeName) ?? collection.modes.find((item: any) => item.modeId === collection.defaultModeId);
+      usedMode = mode && mode.name !== modeName ? mode.name : undefined;
+      value = mode && target.valuesByMode[mode.modeId];
+    }
+    const final = value && typeof value === "object" && typeof value.r === "number" ? colorHex(value, value.a ?? 1) : value;
+    if (unresolved) out[modeName] = { unresolved, alias };
+    else if (alias.length > 0) out[modeName] = { value: final, alias, ...(usedMode ? { mode: usedMode } : {}) };
+    else out[modeName] = final;
+  }
+  return out;
+}
+
+function lookupVariableObject(id: string, ctx: SerializeContext) {
+  let pending = ctx.variableObjects.get(id);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        return await figma.variables.getVariableByIdAsync(id);
+      } catch {
+        return null;
+      }
+    })();
+    ctx.variableObjects.set(id, pending);
+  }
+  return pending;
+}
+
 export async function describeVariable(id: string, ctx: SerializeContext) {
   return lookupVariable(id, ctx);
 }
@@ -887,6 +954,26 @@ export function getBounds(node: any) {
     return { x: round(node.x), y: round(node.y), width: round(node.width), height: round(node.height) };
   }
   return undefined;
+}
+
+/** Bounds in page coordinates, so nodes with different parents can be compared. */
+export function getAbsoluteBounds(node: any) {
+  const box = safe(() => node.absoluteBoundingBox);
+  if (box) return { x: round(box.x), y: round(box.y), width: round(box.width), height: round(box.height) };
+  const transform = safe(() => node.absoluteTransform);
+  const bounds = getBounds(node);
+  if (!bounds || !Array.isArray(transform)) return undefined;
+  return { ...bounds, x: round(transform[0][2]), y: round(transform[1][2]) };
+}
+
+/** True when the node or any parent is hidden, i.e. it is not on the canvas whatever its own visible says. */
+export function isHidden(node: any, cache: Map<string, boolean> = new Map()): boolean {
+  if (!node || node.type === "PAGE" || node.type === "DOCUMENT") return false;
+  const known = cache.get(node.id);
+  if (known !== undefined) return known;
+  const hidden = safe(() => node.visible) === false || isHidden(safe(() => node.parent), cache);
+  cache.set(node.id, hidden);
+  return hidden;
 }
 
 export function round(value: number, digits = 2) {

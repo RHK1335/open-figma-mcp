@@ -4,9 +4,9 @@
 // - Reading a node on a page that is not loaded makes Figma load that page first
 //   (figma.getNodeByIdAsync, page.loadAsync). Figma gives that load about 10 s and then
 //   throws "Unable to establish connection to Figma after 10 seconds. Please check your
-//   internet connection." even though nothing is wrong with the connection: a large page
-//   simply takes longer. The load is retried here and, if it still fails, reported as
-//   what it is.
+//   internet connection." The same error comes for a very large page, for a node id that
+//   does not exist, and when Figma really is offline. The load is retried here and, if it
+//   still fails, reported with those three causes.
 // - figma.loadAllPagesAsync() on a large file can take longer than the bridge waits, and
 //   walking figma.root with an await per node is slow. Document-wide searches therefore
 //   load and search one page at a time, stop once the limit is reached, and stop with a
@@ -69,7 +69,11 @@ export function getLastLoadFailure() {
   return lastLoadFailure;
 }
 
+/** Pages that failed since the last page that did load: two or more point at the connection. */
+const failedPages = new Set<string>();
+
 export function recordLoadFailure(failure: Omit<LoadFailure, "at">) {
+  if (failure.pageId) failedPages.add(failure.pageId);
   lastLoadFailure = { at: new Date().toISOString(), ...failure };
 }
 
@@ -78,6 +82,7 @@ export function resetPageState() {
   activity = null;
   lastLoadFailure = null;
   loadedPages.clear();
+  failedPages.clear();
 }
 
 export function markPageLoaded(pageId: string) {
@@ -94,7 +99,7 @@ export function isPageMarkedLoaded(pageId: string) {
 export type RetryOptions = {
   /** Most attempts, the first one included. */
   attempts?: number;
-  /** No new attempt starts once this much time has passed. */
+  /** Hard limit for all attempts together; an attempt still running then is given up on. */
   budgetMs?: number;
   /** Pause between attempts. */
   delayMs?: number;
@@ -115,7 +120,9 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 /**
  * Runs fn and retries it while Figma reports its page-load limit. Other errors are thrown
  * at once. After the last attempt the error is a FigmaLoadTimeoutError carrying the
- * attempt count and elapsed time; describe it with loadTimeoutMessage.
+ * attempt count and elapsed time; describe it with loadTimeoutMessage. An attempt can take
+ * far longer than Figma's nominal 10 s (35 s was seen), so each one is also cut off when the
+ * budget ends. Figma keeps loading in the background, so a later call may succeed at once.
  */
 export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const attempts = Math.max(1, options.attempts ?? 5);
@@ -128,8 +135,9 @@ export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptio
   for (;;) {
     attempt += 1;
     try {
-      return await fn();
+      return await withinBudget(fn(), budgetMs - (now() - start));
     } catch (error) {
+      if (error instanceof BudgetSpentError) throw new FigmaLoadTimeoutError(error.message, attempt, now() - start, error.message);
       if (!isFigmaLoadTimeout(error)) throw error;
       const elapsedMs = now() - start;
       if (attempt >= attempts || elapsedMs >= budgetMs) {
@@ -146,16 +154,33 @@ export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptio
   }
 }
 
+class BudgetSpentError extends Error {}
+
+function withinBudget<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new BudgetSpentError("Figma did not answer in time.")), Math.max(0, ms));
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
 /** The error text for a page that Figma could not load in time. */
 export function loadTimeoutMessage(target: { nodeId?: string; pageId?: string; pageName?: string }, attempts: number, elapsedMs: number) {
   const page = target.pageId ? `page "${target.pageName ?? "?"}" (${target.pageId})` : "the page that holds this node";
   const what = target.nodeId ? `node ${target.nodeId}: Figma could not load ${page}` : `Figma could not load ${page}`;
   const seconds = Math.round(elapsedMs / 1000);
   const tries = attempts === 1 ? "1 attempt" : `${attempts} attempts`;
+  const connection = "Figma Desktop has lost its connection to Figma's servers";
+  const large = "the page is very large (Figma stops each load after about 10 s)";
+  const causes = failedPages.size > 1
+    ? [`${connection} (most likely: ${failedPages.size} different pages failed in a row)`, large]
+    : [large, connection];
+  if (target.nodeId) causes.unshift("the node id does not exist");
+  const list = causes.map((cause, index) => `(${index + 1}) ${cause}`).join(", ");
   const fix = target.pageId
-    ? `Open the page in Figma (or call figma_navigate_to_page with pageId ${target.pageId}), then retry.`
-    : "Open the page in Figma, or call figma_load_page / figma_navigate_to_page with its pageId, then retry; pass pageId with the request when you know it.";
-  return `Page load timed out for ${what}. Figma stops each page load after about 10 s and the page did not finish in ${tries} (${seconds} s). The plugin and the bridge are connected; this is not a network problem. The page is probably very large. ${fix}`;
+    ? `Open the page in Figma to see whether it appears (or call figma_navigate_to_page with pageId ${target.pageId}), then retry.`
+    : "Check the id first. Then open the page in Figma, or call figma_load_page with its pageId, and retry; pass pageId with the request when you know it.";
+  return `Page load timed out for ${what}: no result in ${tries} (${seconds} s). The plugin and the bridge are connected. Possible causes: ${list}. ${fix}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +214,7 @@ export async function ensurePageLoaded(page: LoadablePage, options: RetryOptions
     throw error;
   }
   loadedPages.add(page.id);
+  failedPages.clear();
   return { id: page.id, name: page.name, alreadyLoaded: false, attempts, elapsedMs: now() - start };
 }
 
@@ -197,18 +223,28 @@ export async function ensurePageLoaded(page: LoadablePage, options: RetryOptions
 
 export type Match = { query?: string; types?: Set<string> | null };
 
+/**
+ * Text form used to compare names: case-insensitive, and "İ", "I", "ı" and "i" are the same
+ * letter. Plain toLowerCase() turns "İ" into "i" + U+0307 and "I" into "i", so "işletme" never
+ * matched "İşletme" and "ışık" never matched "IŞIK".
+ */
+export function foldText(text: string) {
+  return text.normalize("NFC").toLowerCase().replace(/i\u0307/g, "i").replace(/\u0131/g, "i");
+}
+
 function nameMatches(node: LooseNode, query: string | undefined) {
-  return !query || String(node.name ?? "").toLowerCase().includes(query);
+  return !query || foldText(String(node.name ?? "")).includes(query);
 }
 
 /**
  * Nodes under root (root included unless it is a page or the document) whose name
- * contains query (lower case) and whose type is in types. Uses Figma's native
+ * contains query (see foldText) and whose type is in types. Uses Figma's native
  * findAllWithCriteria / findAll where available: one call per root instead of one
  * await per node.
  */
 export function findMatches(root: LooseNode, match: Match): LooseNode[] {
-  const { query, types } = match;
+  const { types } = match;
+  const query = match.query ? foldText(match.query) : undefined;
   const accepts = (node: LooseNode) => (!types || types.has(node.type)) && nameMatches(node, query);
   const found: LooseNode[] = [];
   if (root.type !== "PAGE" && root.type !== "DOCUMENT" && accepts(root)) found.push(root);
@@ -242,7 +278,7 @@ export type PageSearchReport = {
   searchedPages: Array<{ id: string; name?: string; ms: number }>;
   skippedPages: Array<{ id: string; name?: string; reason: string }>;
   truncated: boolean;
-  reason?: "limit" | "timeBudget" | "pageLoad";
+  reason?: "limit" | "timeBudget" | "pageLoad" | "pageNotFound";
   elapsedMs: number;
 };
 
@@ -254,14 +290,21 @@ export type PageSearchOptions = {
   load?: (page: LoadablePage) => Promise<unknown>;
 };
 
+/** done: the caller has enough results. more: it also left matches of this root out. */
+export type VisitResult = boolean | { done: boolean; more: boolean };
+
+export function visitOutcome(result: VisitResult) {
+  return typeof result === "boolean" ? { done: result, more: false } : result;
+}
+
 /**
- * Loads and searches pages one by one. visit returns true when the caller has enough
- * results; the remaining pages are then skipped. A page Figma cannot load is skipped and
- * listed, not fatal.
+ * Loads and searches pages one by one. Once visit reports done, the remaining pages are
+ * skipped; the report is truncated if pages or matches were left out. A page Figma cannot
+ * load is skipped and listed, not fatal.
  */
 export async function searchPages(
   pages: readonly LoadablePage[],
-  visit: (page: LoadablePage) => Promise<boolean> | boolean,
+  visit: (page: LoadablePage) => Promise<VisitResult> | VisitResult,
   options: PageSearchOptions = {}
 ): Promise<PageSearchReport> {
   const now = options.now ?? Date.now;
@@ -288,11 +331,11 @@ export async function searchPages(
       continue;
     }
     setActivity({ stage: "searching page", command: options.command, pageId: page.id, pageName: page.name, attempt: undefined });
-    const done = await visit(page);
+    const { done, more } = visitOutcome(await visit(page));
     report.searchedPages.push({ id: page.id, name: page.name, ms: now() - pageStart });
     if (done) {
       const rest = pages.slice(index + 1);
-      if (rest.length > 0) {
+      if (rest.length > 0 || more) {
         report.truncated = true;
         report.reason = "limit";
         for (const skipped of rest) report.skippedPages.push({ id: skipped.id, name: skipped.name, reason: "limit reached" });

@@ -1,11 +1,16 @@
 import {
   collectBoundVariableIds,
   createContext,
+  describeStyleVars,
   describeVariable,
   DetailLevel,
+  getAbsoluteBounds,
   getBounds,
+  isHidden,
   isMixed,
+  resolveVariableValues,
   round,
+  safe,
   serializeNode,
   serializePaints,
   serializeTree,
@@ -16,6 +21,7 @@ import {
   ensurePageLoaded,
   FigmaLoadTimeoutError,
   findMatches,
+  foldText,
   getActivity,
   getLastLoadFailure,
   isFigmaLoadTimeout,
@@ -24,8 +30,11 @@ import {
   recordLoadFailure,
   searchPages,
   setActivity,
+  visitOutcome,
   withLoadRetry,
-  type PageSearchReport
+  type Match,
+  type PageSearchReport,
+  type VisitResult
 } from "./pages";
 
 figma.showUI(__html__, { width: 280, height: 156 });
@@ -40,6 +49,8 @@ type AnyNode = BaseNode & Record<string, any>;
 
 figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: number; height?: number }) => {
   if (!message || !("id" in message)) {
+    // Sent on every (re)connection: the bridge knows nothing about this file until it gets a status.
+    if (message?.type === "ui-ready") postPluginStatus();
     if (message?.type === "resize-ui") {
       figma.ui.resize(Number(message.width || 280), Number(message.height || 156));
     }
@@ -50,9 +61,10 @@ figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: num
   // working (and on what), so a slow page load is not mistaken for a dead plugin.
   // The message has no top-level id, so bridges that predate it ignore it.
   const startedAt = Date.now();
+  running.add(message.id);
   setActivity({ stage: "running", command: message.command, pageId: undefined, pageName: undefined, nodeId: undefined, attempt: undefined });
   const heartbeat = setInterval(() => {
-    figma.ui.postMessage({ type: "progress", requestId: message.id, command: message.command, elapsedMs: Date.now() - startedAt, activity: getActivity() });
+    figma.ui.postMessage({ type: "progress", requestId: message.id, command: message.command, elapsedMs: Date.now() - startedAt, activity: ownActivity(message.command) });
   }, PROGRESS_INTERVAL_MS);
 
   try {
@@ -66,18 +78,27 @@ figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: num
     });
   } finally {
     clearInterval(heartbeat);
-    setActivity(null);
+    running.delete(message.id);
+    if (running.size === 0) setActivity(null);
     postPluginStatus();
   }
 };
 
 const PROGRESS_INTERVAL_MS = 5000;
 
-/** Error text for the bridge. Figma's own page-load error blames the network; say what it is. */
+/** Requests in progress. Several can overlap, but there is only one activity record. */
+const running = new Set<string>();
+
+/** The activity record, unless it may describe another request that runs at the same time. */
+function ownActivity(command: string) {
+  return running.size <= 1 ? getActivity() : { stage: "running", command };
+}
+
+/** Error text for the bridge. Figma's own page-load error only blames the network; list the possible causes. */
 function describeError(error: unknown, command: string, elapsedMs: number) {
   const text = error instanceof Error ? error.message : String(error);
   if (error instanceof FigmaLoadTimeoutError || !isFigmaLoadTimeout(error)) return text;
-  const activity = getActivity();
+  const activity: ReturnType<typeof getActivity> = ownActivity(command);
   const target = { pageId: activity?.pageId, pageName: activity?.pageName, nodeId: activity?.nodeId };
   recordLoadFailure({ command, ...target, attempts: 1, elapsedMs, error: text });
   return `${loadTimeoutMessage(target, 1, elapsedMs)} (while running ${command})`;
@@ -284,11 +305,6 @@ async function loadPage(params: Record<string, unknown>) {
   return { ...result, name: page.name, childCount: page.children.length };
 }
 
-/** Loads every page, one at a time, instead of figma.loadAllPagesAsync(). */
-async function loadAllPagesForTraversal(command = "load_all_pages") {
-  for (const page of figma.root.children) await ensurePageLoaded(page as any, { command });
-}
-
 function postPluginStatus() {
   figma.ui.postMessage({
     type: "plugin_status",
@@ -305,13 +321,17 @@ function postPluginStatus() {
 
 async function getDocument(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
-  const detail = parseDetail(params.detail);
-  if (depth > 0) await loadAllPagesForTraversal("get_document");
-  const ctx = createContext(detail);
-  return {
-    fileName: figma.root.name,
-    pages: await Promise.all(figma.root.children.map((page) => serializeTree(page, depth, ctx)))
-  };
+  const ctx = createContext(parseDetail(params.detail));
+  const pages: unknown[] = [];
+  for (const page of figma.root.children) {
+    try {
+      if (depth > 0) await ensurePageLoaded(page as any, { command: "get_document" });
+      pages.push(await serializeTree(page, depth, ctx));
+    } catch (error) {
+      pages.push({ id: page.id, name: page.name, type: "PAGE", error: errorText(error) });
+    }
+  }
+  return { fileName: figma.root.name, pages };
 }
 
 function getMetadata() {
@@ -334,47 +354,134 @@ function getPages() {
 }
 
 async function getNodesInfo(params: Record<string, unknown>) {
-  const nodes = await requireSceneNodes(getNodeIds(params));
   const ctx = createContext(parseDetail(params.detail));
-  return Promise.all(nodes.map((node) => serializeTree(node, Number(params.depth ?? 1), ctx)));
+  return readEach(getNodeIds(params), async (id) => serializeTree(await requireSceneNode(id), Number(params.depth ?? 1), ctx));
+}
+
+/** One result per id. A node that cannot be read becomes { nodeId, error }; only if none can be read is it an error. */
+async function readEach<T>(nodeIds: string[], read: (nodeId: string) => Promise<T>): Promise<Array<T | { nodeId: string; error: string }>> {
+  if (nodeIds.length === 0) throw new Error("nodeIds is required.");
+  const failures: unknown[] = [];
+  const results = await Promise.all(nodeIds.map(async (nodeId) => {
+    try {
+      return await read(nodeId);
+    } catch (error) {
+      failures.push(error);
+      return { nodeId, error: errorText(error) };
+    }
+  }));
+  if (failures.length === nodeIds.length) throw joinErrors(failures);
+  return results;
+}
+
+function joinErrors(errors: unknown[]) {
+  return errors.length === 1 ? errors[0] : new Error(Array.from(new Set(errors.map(errorText))).join(" | "));
+}
+
+function errorText(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function getDesignContext(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
   const ctx = createContext(parseDetail(params.detail));
-  // nodeIds without nodeId: one tree per id (an array), like figma_get_nodes_info.
-  if (!(typeof params.nodeId === "string" && params.nodeId) && Array.isArray(params.nodeIds) && params.nodeIds.length > 0) {
-    const nodes = await Promise.all(getNodeIds(params).map(requireNode));
-    return Promise.all(nodes.map((node) => serializeTree(node, depth, ctx)));
-  }
-  const root = typeof params.nodeId === "string" && params.nodeId
-    ? await requireNode(params.nodeId)
-    : figma.currentPage.selection[0] || figma.currentPage;
-
+  const nodeIds = getNodeIds(params);
+  // nodeIds: one tree per id (an array), like figma_get_nodes_info. nodeId alone: the tree itself.
+  if (Array.isArray(params.nodeIds)) return readEach(nodeIds, async (id) => serializeTree(await requireNode(id), depth, ctx));
+  const root = nodeIds.length > 0 ? await requireNode(nodeIds[0]) : figma.currentPage.selection[0] || figma.currentPage;
   return serializeTree(root, depth, ctx);
 }
 
 async function searchNodes(params: Record<string, unknown>) {
-  const query = String(params.query || "").toLowerCase();
-  const limit = clamp(Number(params.limit ?? 50), 1, 500);
-  const types = typeSet(params.types);
-  const results: unknown[] = [];
+  const query = String(params.query || "");
   const ctx = createContext("compact");
+  const found = await collectMatches(params, "search_nodes", {
+    match: { query, types: nodeTypes(params.types) },
+    limit: clamp(Number(params.limit ?? 50), 1, 500),
+    toEntry: (node) => serializeTree(node, 0, ctx, false)
+  });
+  return { query, ...found };
+}
 
-  const report = await runSearch(params, "search_nodes", async (root) => {
-    for (const node of findMatches(root as any, { query, types })) {
-      if (results.length >= limit) break;
-      results.push(await serializeTree(node as unknown as BaseNode, 0, ctx, false));
+type Collect = {
+  match: Match;
+  limit: number;
+  toEntry: (node: AnyNode) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  /** Leave out page, parentId and absoluteBounds. */
+  minimal?: boolean;
+  /** Return one entry per distinct key, with a count. */
+  uniqueBy?: (node: AnyNode) => string;
+};
+
+/**
+ * Shared by the three search tools: collects matches under the search roots, up to limit, after
+ * skipping offset matches. Looks one match past the limit, so truncated is false when there are
+ * exactly limit matches (except when whole pages were left unsearched).
+ */
+async function collectMatches(params: Record<string, unknown>, command: string, options: Collect) {
+  const { limit } = options;
+  const offset = Math.max(0, Number(params.offset ?? 0) || 0);
+  const manyRoots = getNodeIds(params).length > 1;
+  const results: Record<string, unknown>[] = [];
+  const pages: Record<string, string> = {};
+  const seen = new Set<string>();
+  const unique = new Map<string, Record<string, unknown> | null>();
+  const hiddenCache = new Map<string, boolean>();
+  let skipped = 0;
+
+  const report = await runSearch(params, command, async (root) => {
+    const page = pageOf(root);
+    for (const node of findUnder(root, options.match, params) as AnyNode[]) {
+      if (manyRoots) {
+        // One root can contain another.
+        if (seen.has(node.id)) continue;
+        seen.add(node.id);
+      }
+      if (params.includeHidden === false && isHidden(node, hiddenCache)) continue;
+      const key = options.uniqueBy?.(node);
+      if (key !== undefined && unique.has(key)) {
+        const first = unique.get(key);
+        if (first) first.count = Number(first.count) + 1;
+        continue;
+      }
+      if (skipped < offset) {
+        skipped += 1;
+        if (key !== undefined) unique.set(key, null);
+        continue;
+      }
+      if (results.length >= limit) return { done: true, more: true };
+      const entry = await options.toEntry(node);
+      if (isHidden(node, hiddenCache)) entry.hidden = true;
+      if (!options.minimal) {
+        if (page) {
+          entry.page = page.id;
+          pages[page.id] = page.name;
+        }
+        if (node.parent) entry.parentId = node.parent.id;
+        const absoluteBounds = getAbsoluteBounds(node);
+        if (absoluteBounds) entry.absoluteBounds = absoluteBounds;
+      }
+      if (manyRoots) entry.rootId = root.id;
+      if (key !== undefined) {
+        entry.count = 1;
+        unique.set(key, entry);
+      }
+      results.push(entry);
     }
-    return results.length >= limit;
+    return { done: results.length >= limit, more: false };
   });
 
-  return { query, count: results.length, results, ...report };
+  return {
+    count: results.length,
+    ...report,
+    ...(report.reason === "limit" ? { nextOffset: offset + results.length } : {}),
+    ...(options.minimal ? {} : { pages }),
+    results
+  };
 }
 
 async function scanTextNodes(params: Record<string, unknown>) {
-  const limit = clamp(Number(params.limit ?? 500), 1, 2000);
-  const results: unknown[] = [];
+  const minimal = params.detail === "minimal";
   const styleNames = new Map<string, Promise<string | undefined>>();
   const styleName = (id: string) => {
     if (!styleNames.has(id)) {
@@ -388,16 +495,15 @@ async function scanTextNodes(params: Record<string, unknown>) {
     }
     return styleNames.get(id) as Promise<string | undefined>;
   };
-  const report = await runSearch(params, "scan_text_nodes", async (root) => {
-    for (const node of findMatches(root as any, { types: new Set(["TEXT"]) })) {
-      if (results.length >= limit) break;
-      await addText(node as unknown as TextNode);
-    }
-    return results.length >= limit;
+  return collectMatches(params, "scan_text_nodes", {
+    match: { types: new Set(["TEXT"]) },
+    limit: clamp(Number(params.limit ?? 500), 1, 2000),
+    minimal,
+    uniqueBy: params.unique === true ? (node) => String(node.characters) : undefined,
+    toEntry: (node) => (minimal ? { id: node.id, characters: node.characters } : describeText(node as unknown as TextNode))
   });
-  return { count: results.length, results, ...report };
 
-  async function addText(text: TextNode) {
+  async function describeText(text: TextNode) {
     const entry: Record<string, unknown> = {
       id: text.id,
       name: text.name,
@@ -412,24 +518,20 @@ async function scanTextNodes(params: Record<string, unknown>) {
     const fills = text.fills as unknown;
     if (isMixed(fills)) entry.fills = "mixed";
     else if (Array.isArray(fills) && fills.length > 0) entry.fills = serializePaints(fills);
-    results.push(entry);
+    return entry;
   }
 }
 
 async function scanNodesByTypes(params: Record<string, unknown>) {
-  const types = new Set((Array.isArray(params.types) ? params.types : []).map(String));
-  if (types.size === 0) throw new Error("types must be a non-empty array.");
-  const limit = clamp(Number(params.limit ?? 500), 1, 2000);
-  const results: unknown[] = [];
+  const types = nodeTypes(params.types);
+  if (!types) throw new Error("types must be a non-empty array.");
   const ctx = createContext("compact");
-  const report = await runSearch(params, "scan_nodes_by_types", async (root) => {
-    for (const node of findMatches(root as any, { types })) {
-      if (results.length >= limit) break;
-      results.push(await serializeTree(node as unknown as BaseNode, 0, ctx, false));
-    }
-    return results.length >= limit;
+  const found = await collectMatches(params, "scan_nodes_by_types", {
+    match: { types },
+    limit: clamp(Number(params.limit ?? 500), 1, 2000),
+    toEntry: (node) => serializeTree(node, 0, ctx, false)
   });
-  return { types: Array.from(types), count: results.length, results, ...report };
+  return { types: Array.from(types), ...found };
 }
 
 async function getReactions(params: Record<string, unknown>) {
@@ -453,9 +555,8 @@ function getViewport() {
 async function getFonts(params: Record<string, unknown>) {
   const used = new Map<string, FontName>();
   const report = await runSearch(params, "get_fonts", (root) => {
-    for (const node of findMatches(root as any, { types: new Set(["TEXT"]) })) {
-      const fontName = (node as unknown as TextNode).fontName;
-      if (!isMixed(fontName)) used.set(`${fontName.family}::${fontName.style}`, fontName);
+    for (const node of findUnder(root, { types: new Set(["TEXT"]) }, params)) {
+      for (const fontName of fontsOf(node as unknown as TextNode)) used.set(`${fontName.family}::${fontName.style}`, fontName);
     }
     return false;
   });
@@ -469,16 +570,25 @@ async function getFonts(params: Record<string, unknown>) {
   return { used: Array.from(used.values()), available, ...report };
 }
 
+/** Every font of a text node, also when parts of it use different fonts. */
+function fontsOf(text: TextNode): FontName[] {
+  if (!isMixed(text.fontName)) return [text.fontName as FontName];
+  const segments = safe(() => text.getStyledTextSegments(["fontName"]));
+  return Array.isArray(segments) ? segments.map((segment) => segment.fontName) : [];
+}
+
 async function getStyles() {
   const paint = await getLocalStyles("Paint");
   const text = await getLocalStyles("Text");
   const effect = await getLocalStyles("Effect");
   const grid = await getLocalStyles("Grid");
+  const ctx = createContext("compact");
+  const describe = (styles: any[]) => Promise.all(styles.map(async (style) => ({ ...serializeStyle(style), vars: await describeStyleVars(style, ctx) })));
   return {
-    paintStyles: paint.map(serializeStyle),
-    textStyles: text.map(serializeStyle),
-    effectStyles: effect.map(serializeStyle),
-    gridStyles: grid.map(serializeStyle)
+    paintStyles: await describe(paint),
+    textStyles: await describe(text),
+    effectStyles: await describe(effect),
+    gridStyles: await describe(grid)
   };
 }
 
@@ -488,9 +598,12 @@ async function getVariableDefs(params: Record<string, unknown> = {}) {
   if (typeof params.nodeId === "string" && params.nodeId) return getUsedVariableDefs(await requireNode(params.nodeId));
   const collections = await callMaybeAsync(api, "getLocalVariableCollections");
   const variables = await callMaybeAsync(api, "getLocalVariables");
+  const ctx = createContext("compact");
+  for (const collection of collections || []) ctx.collections.set(collection.id, Promise.resolve(collection));
+  for (const variable of variables || []) ctx.variableObjects.set(variable.id, Promise.resolve(variable));
   return {
-    collections: (collections || []).map(serializeVariableCollection),
-    variables: (variables || []).map(serializeVariable)
+    collections: (collections || []).map((collection: any) => serializeVariableCollection(collection)),
+    variables: await Promise.all((variables || []).map(async (variable: any) => ({ ...serializeVariable(variable), values: await resolveVariableValues(variable, ctx) })))
   };
 }
 
@@ -517,7 +630,7 @@ async function getUsedVariableDefs(root: BaseNode) {
       continue;
     }
     const info = await describeVariable(id, ctx);
-    const entry: Record<string, unknown> = { ...serializeVariable(variable) };
+    const entry: Record<string, unknown> = { ...serializeVariable(variable), values: await resolveVariableValues(variable, ctx) };
     if (info?.collection) entry.collection = info.collection;
     if (variable.remote === true) entry.remote = true;
     variables.push(entry);
@@ -545,39 +658,61 @@ async function getUsedVariableDefs(root: BaseNode) {
 async function getLocalComponents() {
   // Page by page: with documentAccess "dynamic-page", find* on figma.root is refused
   // unless figma.loadAllPagesAsync() ran, which is what made large files time out.
+  // A page that cannot be loaded is listed in skippedPages instead of failing the whole list.
   const nodes: AnyNode[] = [];
   const types = new Set(["COMPONENT_SET", "COMPONENT"]);
-  for (const page of figma.root.children) {
-    await ensurePageLoaded(page as any, { command: "get_local_components" });
-    nodes.push(...(findMatches(page as any, { types }) as AnyNode[]));
-  }
+  const report = await searchPages(figma.root.children as any, (page) => {
+    for (const node of findMatches(page, { types })) nodes.push(node as AnyNode);
+    return false;
+  }, { command: "get_local_components", timeBudgetMs: COMPONENT_BUDGET_MS });
   const components: unknown[] = [];
   for (const node of nodes) {
     if (node.type === "COMPONENT" && node.parent?.type === "COMPONENT_SET") continue;
     components.push(await summarizeComponent(node));
   }
-  return { components };
+  return report.truncated
+    ? { components, truncated: true, reason: report.reason, skippedPages: report.skippedPages }
+    : { components };
 }
+
+const COMPONENT_BUDGET_MS = 240000;
 
 async function getAnnotations(params: Record<string, unknown>) {
   const annotations: unknown[] = [];
-  const annotationKeys = (node: AnyNode): string[] =>
-    (typeof node.getPluginDataKeys === "function" ? node.getPluginDataKeys() : []).filter((key: string) => key.toLowerCase().includes("annotation"));
-  const report = await runSearch(params, "get_annotations", (root) => {
+  const pluginKeys = (node: AnyNode): string[] =>
+    (safe(() => node.getPluginDataKeys()) || []).filter((key: string) => key.toLowerCase().includes("annotation"));
+  const notes = (node: AnyNode): any[] => {
+    const list = safe(() => node.annotations);
+    return Array.isArray(list) ? list : [];
+  };
+  const isAnnotated = (node: AnyNode) => notes(node).length > 0 || pluginKeys(node).length > 0;
+  let categories: Map<string, string> | undefined;
+
+  const report = await runSearch(params, "get_annotations", async (root) => {
     const anyRoot = root as AnyNode;
-    const nodes: AnyNode[] = typeof anyRoot.findAll === "function" ? anyRoot.findAll((node: AnyNode) => annotationKeys(node).length > 0) : [];
-    if (root.type !== "PAGE" && annotationKeys(anyRoot).length > 0) nodes.unshift(anyRoot);
+    const nodes: AnyNode[] = skippingHidden(root, params, () => (typeof anyRoot.findAll === "function" ? anyRoot.findAll(isAnnotated) : [])) || [];
+    if (root.type !== "PAGE" && isAnnotated(anyRoot)) nodes.unshift(anyRoot);
     for (const node of nodes) {
-      const keys = annotationKeys(node);
-      annotations.push({
-        nodeId: node.id,
-        nodeName: node.name,
-        annotations: Object.fromEntries(keys.map((key: string) => [key, node.getPluginData(key)]))
-      });
+      const entry: Record<string, unknown> = { nodeId: node.id, nodeName: node.name };
+      const own = notes(node);
+      if (own.some((note) => note.categoryId) && !categories) categories = await annotationCategories();
+      entry.annotations = own.map((note) => ({ ...note, category: note.categoryId ? categories?.get(note.categoryId) : undefined }));
+      const keys = pluginKeys(node);
+      if (keys.length > 0) entry.pluginData = Object.fromEntries(keys.map((key) => [key, node.getPluginData(key)]));
+      annotations.push(entry);
     }
     return false;
   });
   return { annotations, ...report };
+}
+
+async function annotationCategories() {
+  try {
+    const list = await (figma as any).annotations.getAnnotationCategoriesAsync();
+    return new Map<string, string>(list.map((category: any) => [category.id, category.label]));
+  } catch {
+    return new Map<string, string>();
+  }
 }
 
 async function exportTokens() {
@@ -595,6 +730,7 @@ async function getLibraries(params: Record<string, unknown>) {
     metadata: getMetadata(),
     pages: getPages(),
     components: components.components,
+    componentsSkippedPages: components.skippedPages,
     styles,
     variables,
     fonts
@@ -602,10 +738,11 @@ async function getLibraries(params: Record<string, unknown>) {
 }
 
 async function searchDesignSystem(params: Record<string, unknown>) {
-  const query = String(params.query || "").toLowerCase();
+  const query = String(params.query || "");
+  const folded = foldText(query);
   const limit = clamp(Number(params.limit ?? 50), 1, 500);
-  const types = Array.isArray(params.types) ? new Set(params.types.map(String)) : null;
-  const libraries = await getLibraries({ includeAvailableFonts: params.includeAvailableFonts === true });
+  const types = Array.isArray(params.types) && params.types.length > 0 ? new Set(params.types.map(String)) : null;
+  const wants = (...names: string[]) => !types || names.some((name) => types.has(name));
   const results: Record<string, unknown[]> = {
     component: [],
     paintStyle: [],
@@ -616,34 +753,48 @@ async function searchDesignSystem(params: Record<string, unknown>) {
     font: [],
     page: []
   };
+  const matches: Record<string, number> = {};
   let total = 0;
 
-  const add = (type: string, item: Record<string, unknown>) => {
-    if (total >= limit) return;
-    if (types && !types.has(type)) return;
-    const name = String(item.name || item.family || "");
-    if (query && !name.toLowerCase().includes(query)) return;
-    results[type].push({ type, ...item });
-    total += 1;
+  const add = (type: string, items: any[]) => {
+    if (!wants(type)) return;
+    for (const item of items) {
+      if (folded && !foldText(String(item.name || "")).includes(folded)) continue;
+      matches[type] = (matches[type] || 0) + 1;
+      if (total >= limit) continue;
+      results[type].push({ type, ...item });
+      total += 1;
+    }
   };
 
-  for (const component of (libraries.components as Record<string, unknown>[])) add("component", component);
-  const styles = libraries.styles as Record<string, Record<string, unknown>[]>;
-  for (const style of styles.paintStyles || []) add("paintStyle", style);
-  for (const style of styles.textStyles || []) add("textStyle", style);
-  for (const style of styles.effectStyles || []) add("effectStyle", style);
-  for (const style of styles.gridStyles || []) add("gridStyle", style);
-  const variables = libraries.variables as { variables?: Record<string, unknown>[] };
-  for (const variable of variables.variables || []) add("variable", variable);
-  const fonts = libraries.fonts as { used?: Record<string, unknown>[]; available?: Record<string, unknown>[] };
-  for (const font of [...(fonts.used || []), ...(fonts.available || [])]) {
-    const family = typeof font.fontName === "object" && font.fontName ? (font.fontName as FontName).family : String(font.family || "");
-    const style = typeof font.fontName === "object" && font.fontName ? (font.fontName as FontName).style : String(font.style || "");
-    add("font", { name: `${family} ${style}`.trim(), family, style });
+  // Collect only what was asked for: components need every page loaded.
+  let skippedPages: unknown;
+  if (wants("component")) {
+    const local = await getLocalComponents();
+    skippedPages = local.skippedPages;
+    add("component", local.components);
   }
-  for (const page of libraries.pages as Record<string, unknown>[]) add("page", page);
+  if (wants("paintStyle", "textStyle", "effectStyle", "gridStyle")) {
+    const styles = await getStyles();
+    add("paintStyle", styles.paintStyles);
+    add("textStyle", styles.textStyles);
+    add("effectStyle", styles.effectStyles);
+    add("gridStyle", styles.gridStyles);
+  }
+  if (wants("variable")) add("variable", (await getVariableDefs()).variables);
+  if (wants("font")) add("font", (await getFonts({})).used.map(({ family, style }) => ({ name: `${family} ${style}`.trim(), family, style })));
+  add("page", getPages());
 
-  return { query, types: types ? Array.from(types) : undefined, count: total, results };
+  const matched = Object.values(matches).reduce((sum, count) => sum + count, 0);
+  return {
+    query,
+    types: types ? Array.from(types) : undefined,
+    count: total,
+    truncated: matched > total || skippedPages !== undefined,
+    matches,
+    skippedPages,
+    results
+  };
 }
 
 async function createFrame(params: Record<string, unknown>) {
@@ -683,11 +834,7 @@ async function createEllipse(params: Record<string, unknown>) {
 
 async function createText(params: Record<string, unknown>) {
   const parent = await getParentNode(params.parentId);
-  const fontName = {
-    family: String(params.fontFamily || "Inter"),
-    style: String(params.fontStyle || "Regular")
-  };
-  const loadedFontName = await loadFontWithFallback(fontName);
+  const loadedFontName = await loadRequestedFont(params);
   const textNode = figma.createText();
   textNode.fontName = loadedFontName;
   textNode.fontSize = Number(params.fontSize ?? 16);
@@ -823,29 +970,34 @@ async function createScreenFrames(params: Record<string, unknown>) {
 async function setText(nodeId: string, text: string) {
   const node = await requireNode(nodeId);
   if (node.type !== "TEXT") throw new Error(`Node ${nodeId} is ${node.type}, not TEXT.`);
-  const fontName = isMixed(node.fontName) ? { family: "Inter", style: "Regular" } : node.fontName;
-  node.fontName = await loadFontWithFallback(fontName);
+  // Setting characters on mixed text keeps the first character's style.
+  await loadExistingFonts(node);
   node.characters = text;
   selectAndCommit([node]);
   return serializeNode(node, 0, "full");
 }
 
 async function setFills(params: Record<string, unknown>) {
-  const paint = makeSolidPaint(String(params.color || params.fillColor || "#18A0FB"), numberOrUndefined(params.opacity));
+  const color = params.color || params.fillColor;
+  if (!color) throw new Error("color is required.");
+  const paint = makeSolidPaint(String(color), numberOrUndefined(params.opacity));
   return mutateNodes(params, "set_fills", (node) => {
     requireMixin(node, "fills", "fills");
+    if (params.mode === "append" && isMixed(node.fills)) throw new Error("Parts of this text have different fills; append is not possible.");
     node.fills = params.mode === "append" && Array.isArray(node.fills) ? [...node.fills, paint] : [paint];
     return { fills: serializePaints(node.fills) };
   });
 }
 
 async function setStrokes(params: Record<string, unknown>) {
-  const paint = makeSolidPaint(String(params.color || params.strokeColor || "#111827"), numberOrUndefined(params.opacity));
+  const color = params.color || params.strokeColor;
+  if (!color && params.strokeWeight == null) throw new Error("color or strokeWeight is required.");
+  const paint = color ? makeSolidPaint(String(color), numberOrUndefined(params.opacity)) : null;
   return mutateNodes(params, "set_strokes", (node) => {
     requireMixin(node, "strokes", "strokes");
-    node.strokes = params.mode === "append" && Array.isArray(node.strokes) ? [...node.strokes, paint] : [paint];
+    if (paint) node.strokes = params.mode === "append" && Array.isArray(node.strokes) ? [...node.strokes, paint] : [paint];
     if (params.strokeWeight != null && "strokeWeight" in node) node.strokeWeight = Number(params.strokeWeight);
-    return { strokes: serializePaints(node.strokes), strokeWeight: node.strokeWeight };
+    return { strokes: serializePaints(node.strokes), strokeWeight: isMixed(node.strokeWeight) ? "mixed" : node.strokeWeight };
   });
 }
 
@@ -908,17 +1060,21 @@ async function setCornerRadius(params: Record<string, unknown>) {
 }
 
 async function setAutoLayout(params: Record<string, unknown>) {
-  const node = await requireSceneNode(String(params.nodeId || getNodeIds(params)[0]));
-  if (node.type !== "FRAME" && node.type !== "COMPONENT" && node.type !== "INSTANCE") throw new Error("Node does not support auto layout.");
-  applyAutoLayout(node as FrameNode, params);
-  selectAndCommit([node]);
-  return serializeNode(node, 0, "full");
+  const nodes = await requireSceneNodes(getNodeIds(params));
+  for (const node of nodes) {
+    if (!("layoutMode" in node)) throw new Error(`Node ${node.id} does not support auto layout.`);
+  }
+  for (const node of nodes) applyAutoLayout(node as AnyNode, params);
+  selectAndCommit(nodes);
+  const results = await Promise.all(nodes.map((node) => serializeNode(node, 0, "full")));
+  return results.length === 1 ? results[0] : { count: results.length, results };
 }
 
 async function deleteNodes(params: Record<string, unknown>) {
   const nodes = await requireSceneNodes(getNodeIds(params));
   const results = nodes.map((node) => ({ nodeId: node.id, nodeName: node.name, removed: true }));
-  for (const node of nodes) node.remove();
+  // A node inside another deleted node is already gone.
+  for (const node of nodes) if (!node.removed) node.remove();
   figma.commitUndo();
   return { count: results.length, results };
 }
@@ -952,14 +1108,20 @@ async function reorderNodes(params: Record<string, unknown>) {
   return mutateNodes(params, "reorder_nodes", (node) => {
     const parent = node.parent as AnyNode | null;
     if (!parent || !("children" in parent) || typeof parent.insertChild !== "function") throw new Error("Node has no reorderable parent.");
-    const siblings = parent.children as SceneNode[];
-    const currentIndex = siblings.indexOf(node);
+    const indexNow = () => (parent.children as AnyNode[]).findIndex((child) => child.id === node.id);
+    const last = parent.children.length - 1;
+    const currentIndex = indexNow();
     const targetIndex = order === "sendToBack" ? 0
-      : order === "bringForward" ? Math.min(currentIndex + 1, siblings.length - 1)
+      : order === "bringForward" ? Math.min(currentIndex + 1, last)
         : order === "sendBackward" ? Math.max(currentIndex - 1, 0)
-          : siblings.length - 1;
-    parent.insertChild(targetIndex, node);
-    return { order, index: targetIndex };
+          : last;
+    if (targetIndex === last) parent.appendChild(node);
+    else {
+      parent.insertChild(targetIndex, node);
+      // insertChild may count the node's old position; going forward that lands one place short.
+      if (indexNow() < targetIndex) parent.insertChild(targetIndex + 1, node);
+    }
+    return { order, index: indexNow() };
   });
 }
 
@@ -990,7 +1152,8 @@ async function measureSpacing(params: Record<string, unknown>) {
       nodeId: node.id,
       nodeName: node.name,
       type: node.type,
-      bounds,
+      absoluteBounds: bounds,
+      bounds: getBounds(node),
       center: {
         x: round(bounds.x + bounds.width / 2),
         y: round(bounds.y + bounds.height / 2)
@@ -1002,23 +1165,23 @@ async function measureSpacing(params: Record<string, unknown>) {
     for (let j = i + 1; j < items.length; j += 1) {
       const a = items[i];
       const b = items[j];
-      const aRight = a.bounds.x + a.bounds.width;
-      const bRight = b.bounds.x + b.bounds.width;
-      const aBottom = a.bounds.y + a.bounds.height;
-      const bBottom = b.bounds.y + b.bounds.height;
-      const overlapX = a.bounds.x < bRight && b.bounds.x < aRight;
-      const overlapY = a.bounds.y < bBottom && b.bounds.y < aBottom;
+      const aRight = a.absoluteBounds.x + a.absoluteBounds.width;
+      const bRight = b.absoluteBounds.x + b.absoluteBounds.width;
+      const aBottom = a.absoluteBounds.y + a.absoluteBounds.height;
+      const bBottom = b.absoluteBounds.y + b.absoluteBounds.height;
+      const overlapX = a.absoluteBounds.x < bRight && b.absoluteBounds.x < aRight;
+      const overlapY = a.absoluteBounds.y < bBottom && b.absoluteBounds.y < aBottom;
       pairs.push({
         a: a.nodeId,
         b: b.nodeId,
-        horizontalGap: overlapX ? 0 : round(aRight <= b.bounds.x ? b.bounds.x - aRight : a.bounds.x - bRight),
-        verticalGap: overlapY ? 0 : round(aBottom <= b.bounds.y ? b.bounds.y - aBottom : a.bounds.y - bBottom),
+        horizontalGap: overlapX ? 0 : round(aRight <= b.absoluteBounds.x ? b.absoluteBounds.x - aRight : a.absoluteBounds.x - bRight),
+        verticalGap: overlapY ? 0 : round(aBottom <= b.absoluteBounds.y ? b.absoluteBounds.y - aBottom : a.absoluteBounds.y - bBottom),
         overlaps: overlapX && overlapY,
         alignmentDelta: {
-          left: round(b.bounds.x - a.bounds.x),
+          left: round(b.absoluteBounds.x - a.absoluteBounds.x),
           centerX: round(b.center.x - a.center.x),
           right: round(bRight - aRight),
-          top: round(b.bounds.y - a.bounds.y),
+          top: round(b.absoluteBounds.y - a.absoluteBounds.y),
           centerY: round(b.center.y - a.center.y),
           bottom: round(bBottom - aBottom)
         }
@@ -1048,12 +1211,13 @@ async function alignDistribute(params: Record<string, unknown>) {
   if (align) {
     nodes.forEach((node, index) => {
       const box = bounds[index];
-      if (align === "left") node.x = union.x;
-      else if (align === "centerX") node.x = union.x + union.width / 2 - box.width / 2;
-      else if (align === "right") node.x = union.x + union.width - box.width;
-      else if (align === "top") node.y = union.y;
-      else if (align === "centerY") node.y = union.y + union.height / 2 - box.height / 2;
-      else if (align === "bottom") node.y = union.y + union.height - box.height;
+      // x and y are relative to each node's own parent: move by the difference, do not assign page coordinates.
+      if (align === "left") moveBy(node, "x", union.x - box.x);
+      else if (align === "centerX") moveBy(node, "x", union.x + union.width / 2 - (box.x + box.width / 2));
+      else if (align === "right") moveBy(node, "x", union.x + union.width - (box.x + box.width));
+      else if (align === "top") moveBy(node, "y", union.y - box.y);
+      else if (align === "centerY") moveBy(node, "y", union.y + union.height / 2 - (box.y + box.height / 2));
+      else if (align === "bottom") moveBy(node, "y", union.y + union.height - (box.y + box.height));
     });
   }
 
@@ -1065,8 +1229,9 @@ async function alignDistribute(params: Record<string, unknown>) {
     if (params.spacing != null) {
       let cursor = requireBounds(sorted[0])[axis];
       for (const node of sorted) {
-        node[axis] = cursor;
-        cursor += requireBounds(node)[size] + Number(params.spacing);
+        const box = requireBounds(node);
+        moveBy(node, axis, cursor - box[axis]);
+        cursor += box[size] + Number(params.spacing);
       }
     } else {
       const sortedBounds = sorted.map(requireBounds);
@@ -1078,7 +1243,7 @@ async function alignDistribute(params: Record<string, unknown>) {
       let cursor = first[axis];
       sorted.forEach((node) => {
         const box = requireBounds(node);
-        node[axis] = cursor;
+        moveBy(node, axis, cursor - box[axis]);
         cursor += box[size] + gap;
       });
     }
@@ -1094,16 +1259,21 @@ async function alignDistribute(params: Record<string, unknown>) {
   };
 }
 
+function moveBy(node: SceneNode, axis: "x" | "y", distance: number) {
+  if (distance !== 0) node[axis] += distance;
+}
+
 async function setLayoutGrid(params: Record<string, unknown>) {
   const nodes = await getNodesFromParamsOrSelection(params);
   if (nodes.length === 0) throw new Error("nodeId or current selection is required.");
-  const node = nodes[0];
-  const anyNode = node as AnyNode;
-  if (!("layoutGrids" in anyNode)) throw new Error("Node does not support layout grids.");
+  for (const node of nodes) {
+    if (!("layoutGrids" in node)) throw new Error(`Node ${node.id} does not support layout grids.`);
+  }
   const grid = parseLayoutGrid({ ...params, offset: params.offset ?? params.margin });
-  anyNode.layoutGrids = [grid];
-  selectAndCommit([node]);
-  return { nodeId: node.id, nodeName: node.name, layoutGrids: anyNode.layoutGrids };
+  for (const node of nodes) (node as AnyNode).layoutGrids = [grid];
+  selectAndCommit(nodes);
+  const results = nodes.map((node) => ({ nodeId: node.id, nodeName: node.name, layoutGrids: (node as AnyNode).layoutGrids }));
+  return results.length === 1 ? results[0] : { count: results.length, results };
 }
 
 async function reparentNodes(params: Record<string, unknown>) {
@@ -1123,7 +1293,8 @@ async function batchRenameNodes(params: Record<string, unknown>) {
   const start = Number(params.start ?? 1);
   const results = nodes.map((node, index) => {
     const oldName = node.name;
-    let newName = pattern ? oldName.replace(new RegExp(pattern, params.regex === false ? "" : "g"), replacement) : oldName;
+    let newName = oldName;
+    if (pattern) newName = params.regex === false ? oldName.split(pattern).join(replacement) : oldName.replace(new RegExp(pattern, "g"), replacement);
     if (prefix || suffix) newName = `${prefix}${newName}${suffix}`;
     if (params.numbered === true) newName = `${newName} ${start + index}`;
     node.name = newName;
@@ -1138,24 +1309,88 @@ async function findReplaceText(params: Record<string, unknown>) {
   const find = String(params.find || params.query || "");
   const replace = String(params.replace || params.replacement || "");
   if (!find) throw new Error("find is required.");
-  const useRegex = params.regex === true;
-  const matcher = useRegex ? new RegExp(find, "g") : null;
+  const matcher = params.regex === true ? new RegExp(find, "g") : null;
   const results: unknown[] = [];
+  const errors: unknown[] = [];
   await walk(root, async (node) => {
     if (node.type !== "TEXT") return;
     const text = node as TextNode;
     const original = text.characters;
-    const next = matcher ? original.replace(matcher, replace) : original.split(find).join(replace);
+    const edits = findEdits(original, find, matcher, replace);
+    const next = applyEdits(original, edits);
     if (next === original) return;
-    text.fontName = await loadFontWithFallback(isMixed(text.fontName) ? { family: "Inter", style: "Regular" } : text.fontName);
-    text.characters = next;
-    results.push({ nodeId: text.id, nodeName: text.name, oldText: original, newText: next });
+    try {
+      await loadExistingFonts(text);
+      replaceRanges(text, edits, next);
+      results.push({ nodeId: text.id, nodeName: text.name, oldText: original, newText: next });
+    } catch (error) {
+      errors.push({ nodeId: text.id, nodeName: text.name, error: errorText(error) });
+    }
   });
   figma.commitUndo();
-  return { count: results.length, results };
+  return { count: results.length, results, ...(errors.length > 0 ? { errors } : {}) };
+}
+
+type TextEdit = { start: number; end: number; text: string };
+
+function findEdits(original: string, find: string, matcher: RegExp | null, replace: string): TextEdit[] {
+  const edits: TextEdit[] = [];
+  if (matcher) {
+    original.replace(matcher, (...args: any[]) => {
+      const groups = typeof args[args.length - 1] === "object" ? args.pop() : undefined;
+      const start = args[args.length - 2] as number;
+      const match = args[0] as string;
+      edits.push({ start, end: start + match.length, text: expandReplacement(replace, original, start, args.slice(0, -2), groups) });
+      return match;
+    });
+    return edits;
+  }
+  for (let at = original.indexOf(find); at >= 0; at = original.indexOf(find, at + find.length)) edits.push({ start: at, end: at + find.length, text: replace });
+  return edits;
+}
+
+/** The $ patterns of String.prototype.replace. */
+function expandReplacement(template: string, original: string, start: number, captures: Array<string | undefined>, groups?: Record<string, string | undefined>) {
+  return template.replace(/\$(?:([$&`'])|(\d{1,2})|<([^>]*)>)/g, (token, symbol, digits, name) => {
+    const match = captures[0] as string;
+    if (symbol === "$") return "$";
+    if (symbol === "&") return match;
+    if (symbol === "`") return original.slice(0, start);
+    if (symbol === "'") return original.slice(start + match.length);
+    if (name !== undefined) return groups ? groups[name] ?? "" : token;
+    const isGroup = (value: number) => value >= 1 && value < captures.length;
+    if (isGroup(Number(digits))) return captures[Number(digits)] ?? "";
+    // "$12" with fewer than 12 groups means group 1 followed by "2".
+    if (digits.length === 2 && isGroup(Number(digits[0]))) return (captures[Number(digits[0])] ?? "") + digits[1];
+    return token;
+  });
+}
+
+function applyEdits(original: string, edits: TextEdit[]) {
+  let out = "";
+  let at = 0;
+  for (const edit of edits) {
+    out += original.slice(at, edit.start) + edit.text;
+    at = edit.end;
+  }
+  return out + original.slice(at);
+}
+
+/** Edits only the matched ranges, so the styles of the rest of the text (bold parts, colors, links) stay. */
+function replaceRanges(text: TextNode, edits: TextEdit[], next: string) {
+  if (typeof text.insertCharacters !== "function" || typeof text.deleteCharacters !== "function") {
+    text.characters = next;
+    return;
+  }
+  for (const edit of [...edits].reverse()) {
+    // Inserted after the match first, so the new text takes the style of the match's last character.
+    if (edit.text) text.insertCharacters(edit.end, edit.text, edit.end > 0 ? "BEFORE" : "AFTER");
+    if (edit.end > edit.start) text.deleteCharacters(edit.start, edit.end);
+  }
 }
 
 async function setEffects(params: Record<string, unknown>) {
+  if (!Array.isArray(params.effects)) throw new Error("effects is required; pass [] to remove all effects.");
   const effects = parseEffects(params.effects);
   return mutateNodes(params, "set_effects", (node) => {
     requireMixin(node, "effects", "effects");
@@ -1173,9 +1408,9 @@ async function createPaintStyle(params: Record<string, unknown>) {
 }
 
 async function createTextStyle(params: Record<string, unknown>) {
+  const fontName = await loadRequestedFont(params);
   const style = figma.createTextStyle();
   style.name = String(params.name || "Text Style");
-  const fontName = await loadFontWithFallback({ family: String(params.fontFamily || "Inter"), style: String(params.fontStyle || "Regular") });
   style.fontName = fontName;
   if (params.fontSize != null) style.fontSize = Number(params.fontSize);
   if (params.lineHeight != null) style.lineHeight = { unit: "PIXELS", value: Number(params.lineHeight) };
@@ -1200,10 +1435,17 @@ async function createGridStyle(params: Record<string, unknown>) {
 }
 
 async function updatePaintStyle(params: Record<string, unknown>) {
-  const style = await findStyle(params);
-  if (!style || !("paints" in style)) throw new Error("Paint style not found.");
+  const style = await findStyle(params, ["PAINT"]) as PaintStyle | undefined;
+  if (!style) throw new Error("Paint style not found.");
+  const color = params.color || params.fillColor;
+  const opacity = numberOrUndefined(params.opacity);
+  if (!color && opacity === undefined && !params.name) throw new Error("Nothing to update: give name, color or opacity.");
+  // Only what was asked for: a rename must not touch the paints.
+  const paints = color ? [makeSolidPaint(String(color), opacity)]
+    : opacity !== undefined ? style.paints.map((paint) => ({ ...paint, opacity }))
+      : undefined;
   if (params.name) style.name = String(params.name);
-  (style as PaintStyle).paints = [makeSolidPaint(String(params.color || params.fillColor || "#18A0FB"), numberOrUndefined(params.opacity))];
+  if (paints) style.paints = paints;
   return serializeStyle(style);
 }
 
@@ -1215,18 +1457,27 @@ async function deleteStyle(params: Record<string, unknown>) {
   return { deleted: true, style: result };
 }
 
+const STYLE_TARGETS: Record<string, { type: string; field: string }> = {
+  paint: { type: "PAINT", field: "fillStyleId" },
+  fill: { type: "PAINT", field: "fillStyleId" },
+  stroke: { type: "PAINT", field: "strokeStyleId" },
+  text: { type: "TEXT", field: "textStyleId" },
+  effect: { type: "EFFECT", field: "effectStyleId" },
+  grid: { type: "GRID", field: "gridStyleId" }
+};
+
 async function applyStyleToNode(params: Record<string, unknown>) {
   const node = await requireSceneNode(String(params.nodeId || getNodeIds(params)[0]));
-  const style = await findStyle(params);
+  const requested = params.styleType ? String(params.styleType).toLowerCase() : undefined;
+  if (requested && !STYLE_TARGETS[requested]) throw new Error(`Unsupported styleType: ${requested}. Use one of: ${Object.keys(STYLE_TARGETS).join(", ")}.`);
+  const style = await findStyle(params, requested ? [STYLE_TARGETS[requested].type] : undefined);
   if (!style) throw new Error("Style not found.");
-  const styleType = String(params.styleType || inferStyleType(style));
-  const anyNode = node as AnyNode;
-  if (styleType === "fill" || styleType === "paint") anyNode.fillStyleId = style.id;
-  else if (styleType === "stroke") anyNode.strokeStyleId = style.id;
-  else if (styleType === "text") anyNode.textStyleId = style.id;
-  else if (styleType === "effect") anyNode.effectStyleId = style.id;
-  else if (styleType === "grid") anyNode.gridStyleId = style.id;
-  else throw new Error(`Unsupported styleType: ${styleType}`);
+  const { field } = STYLE_TARGETS[requested || inferStyleType(style)];
+  if (style.type === "TEXT") await figma.loadFontAsync(style.fontName);
+  // With documentAccess "dynamic-page" these ids are read-only and have an async setter.
+  const setter = (node as AnyNode)[`set${field[0].toUpperCase()}${field.slice(1)}Async`];
+  if (typeof setter !== "function") throw new Error(`Node ${node.id} (${node.type}) does not support ${field}.`);
+  await setter.call(node, style.id);
   selectAndCommit([node]);
   return serializeNode(node, 0, "full");
 }
@@ -1238,8 +1489,22 @@ async function bindVariableToNode(params: Record<string, unknown>) {
   const variable = await getVariable(String(params.variableId || params.variableName || ""));
   const field = String(params.field || params.property || "fills");
   const anyNode = node as AnyNode;
-  if (typeof anyNode.setBoundVariable !== "function") throw new Error("Node does not support variable binding.");
-  anyNode.setBoundVariable(field, variable);
+  if (field === "fills" || field === "strokes") {
+    // Paints are bound one by one, not through setBoundVariable.
+    requireMixin(anyNode, field, field);
+    if (variable.resolvedType !== "COLOR") throw new Error(`${field} needs a COLOR variable; "${variable.name}" is ${variable.resolvedType}.`);
+    if (isMixed(anyNode[field])) throw new Error(`Parts of this text have different ${field}; bind them in Figma.`);
+    const paints: any[] = [...anyNode[field]];
+    const solid = paints.map((paint) => paint.type).lastIndexOf("SOLID"); // the topmost one
+    if (solid < 0 && paints.length > 0) throw new Error(`Node has no solid color in ${field} to bind the variable to.`);
+    const bound = api.setBoundVariableForPaint(solid < 0 ? makeSolidPaint("#000000") : paints[solid], "color", variable);
+    paints.splice(Math.max(0, solid), 1, bound);
+    anyNode[field] = paints;
+  } else {
+    if (typeof anyNode.setBoundVariable !== "function") throw new Error("Node does not support variable binding.");
+    if (node.type === "TEXT") await loadExistingFonts(node);
+    anyNode.setBoundVariable(field, variable);
+  }
   selectAndCommit([node]);
   return { nodeId: node.id, field, variable: serializeVariable(variable) };
 }
@@ -1259,17 +1524,21 @@ async function addVariableMode(params: Record<string, unknown>) {
 async function createVariable(params: Record<string, unknown>) {
   const api = requireVariablesApi();
   const collection = await getVariableCollection(String(params.collectionId || params.collectionName || ""));
-  const variable = api.createVariable(String(params.name || "Variable"), collection, String(params.resolvedType || params.type || "COLOR") as any);
+  const type = String(params.resolvedType || params.type || "COLOR").toUpperCase();
+  const variable = api.createVariable(String(params.name || "Variable"), collection, (type === "NUMBER" ? "FLOAT" : type) as any);
   return serializeVariable(variable);
 }
 
 async function setVariableValue(params: Record<string, unknown>) {
-  const variable = await getVariable(String(params.variableId || params.variableName || ""));
-  const collectionRef = params.collectionId || params.collectionName || (variable as any).variableCollectionId;
-  const collection = await getVariableCollection(String(collectionRef || ""));
-  const modeId = String(params.modeId || params.modeName || collection.defaultModeId);
-  const resolvedModeId = collection.modes.find((mode: any) => mode.modeId === modeId || mode.name === modeId)?.modeId || modeId;
-  variable.setValueForMode(resolvedModeId, parseVariableValue(params.value, variable.resolvedType));
+  const collectionRef = String(params.collectionId || params.collectionName || "");
+  const named = collectionRef ? await getVariableCollection(collectionRef) : undefined;
+  const variable = await getVariable(String(params.variableId || params.variableName || ""), named?.id);
+  // Modes belong to the variable's own collection.
+  const collection = named || await getVariableCollection(variable.variableCollectionId);
+  const modeRef = String(params.modeId || params.modeName || collection.defaultModeId);
+  const mode = collection.modes.find((item: any) => item.modeId === modeRef) || collection.modes.find((item: any) => item.name === modeRef);
+  if (!mode) throw new Error(`Mode "${modeRef}" not found in "${collection.name}". Modes: ${collection.modes.map((item: any) => `${item.name} (${item.modeId})`).join(", ")}`);
+  variable.setValueForMode(mode.modeId, parseVariableValue(params.value, variable.resolvedType));
   return serializeVariable(variable);
 }
 
@@ -1356,7 +1625,8 @@ async function swapComponent(params: Record<string, unknown>) {
   if (instance.type !== "INSTANCE") throw new Error("nodeId must point to an INSTANCE.");
   const component = await requireSceneNode(String(params.componentId));
   if (component.type !== "COMPONENT" && component.type !== "COMPONENT_SET") throw new Error("componentId must point to a component.");
-  (instance as InstanceNode).swapComponent(component as ComponentNode);
+  // Figma only accepts a component; for a set, use its default variant.
+  (instance as InstanceNode).swapComponent(component.type === "COMPONENT_SET" ? component.defaultVariant : component);
   selectAndCommit([instance]);
   return serializeNode(instance, 1, "compact");
 }
@@ -1372,7 +1642,8 @@ async function detachInstance(params: Record<string, unknown>) {
 async function setReactions(params: Record<string, unknown>) {
   const node = await requireSceneNode(String(params.nodeId || getNodeIds(params)[0]));
   if (!("reactions" in node)) throw new Error("Node does not support prototype reactions.");
-  (node as AnyNode).reactions = Array.isArray(params.reactions) ? params.reactions : [];
+  if (!Array.isArray(params.reactions)) throw new Error("reactions is required; use figma_remove_reactions to remove them.");
+  await (node as AnyNode).setReactionsAsync(params.reactions);
   selectAndCommit([node]);
   return { nodeId: node.id, reactions: (node as AnyNode).reactions };
 }
@@ -1380,17 +1651,20 @@ async function setReactions(params: Record<string, unknown>) {
 async function removeReactions(params: Record<string, unknown>) {
   const node = await requireSceneNode(String(params.nodeId || getNodeIds(params)[0]));
   if (!("reactions" in node)) throw new Error("Node does not support prototype reactions.");
-  (node as AnyNode).reactions = [];
+  await (node as AnyNode).setReactionsAsync([]);
   selectAndCommit([node]);
   return { nodeId: node.id, reactions: [] };
 }
 
 async function getScreenshot(params: Record<string, unknown>) {
   const nodeIds = getNodeIds(params);
-  const nodes = nodeIds.length > 0 ? await requireSceneNodes(nodeIds) : [figma.currentPage.selection[0] || figma.currentPage];
+  const found = nodeIds.length > 0 ? await readEach(nodeIds, requireSceneNode) : [figma.currentPage.selection[0] || figma.currentPage];
   const format = String(params.format || "PNG").toUpperCase() as "PNG" | "JPG" | "SVG" | "PDF";
   const scale = Number(params.scale || 1);
-  return { exports: await exportNodes(nodes, format, scale, bytesToBase64) };
+  const missing = (item: (typeof found)[number]): item is { nodeId: string; error: string } => !("id" in item);
+  const exported = await exportNodes(found.filter((item) => !missing(item)), format, scale, bytesToBase64);
+  // Same order as requested; a node that could not be read keeps its place as an error.
+  return { exports: found.map((item) => (missing(item) ? { ...item, format } : exported.shift())) };
 }
 
 async function exportFramesToPdf(params: Record<string, unknown>) {
@@ -1402,6 +1676,12 @@ async function generateDiagram(params: Record<string, unknown>) {
   const specs = Array.isArray(params.nodes) ? params.nodes as Record<string, unknown>[] : [];
   const edges = Array.isArray(params.edges) ? params.edges as Record<string, unknown>[] : [];
   if (specs.length === 0) throw new Error("nodes must be a non-empty array.");
+  // Checked before anything is drawn, so a bad request leaves no half-finished diagram behind.
+  const ids = new Set(specs.map((spec) => String(spec.id || "")));
+  if (ids.has("")) throw new Error("Each diagram node requires an id.");
+  for (const edge of edges) {
+    if (!ids.has(String(edge.from)) || !ids.has(String(edge.to))) throw new Error(`Diagram edge references an unknown node: ${String(edge.from)} -> ${String(edge.to)}`);
+  }
 
   const maxX = Math.max(...specs.map((item) => Number(item.x ?? 0) + Number(item.width ?? 180)));
   const maxY = Math.max(...specs.map((item) => Number(item.y ?? 0) + Number(item.height ?? 72)));
@@ -1417,7 +1697,6 @@ async function generateDiagram(params: Record<string, unknown>) {
   const nodeMap: Record<string, { boxId: string; labelId: string; x: number; y: number; width: number; height: number }> = {};
   for (const spec of specs) {
     const id = String(spec.id || "");
-    if (!id) throw new Error("Each diagram node requires an id.");
     const label = String(spec.label || id);
     const width = Number(spec.width ?? 180);
     const height = Number(spec.height ?? 72);
@@ -1451,7 +1730,6 @@ async function generateDiagram(params: Record<string, unknown>) {
   for (const edge of edges) {
     const from = nodeMap[String(edge.from || "")];
     const to = nodeMap[String(edge.to || "")];
-    if (!from || !to) throw new Error(`Diagram edge references an unknown node: ${String(edge.from)} -> ${String(edge.to)}`);
     const start = { x: from.x + from.width / 2, y: from.y + from.height / 2 };
     const end = { x: to.x + to.width / 2, y: to.y + to.height / 2 };
     const line = figma.createLine();
@@ -1459,7 +1737,8 @@ async function generateDiagram(params: Record<string, unknown>) {
     line.x = start.x;
     line.y = start.y;
     line.resize(Math.max(1, distance(start, end)), 0);
-    line.rotation = Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI;
+    // Figma's rotation is counterclockwise while y grows downwards, hence the minus.
+    line.rotation = -Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI;
     line.strokes = [makeSolidPaint(String(edge.color || "#64748B"))];
     line.strokeWeight = Number(edge.strokeWeight ?? 2);
     frame.appendChild(line);
@@ -1495,7 +1774,7 @@ async function generateScreen(params: Record<string, unknown>) {
     screen = existing as FrameNode;
     if (params.name) screen.name = String(params.name);
     if (params.width != null || params.height != null) screen.resize(Number(params.width ?? screen.width), Number(params.height ?? screen.height));
-    screen.fills = [makeSolidPaint(String(params.backgroundColor || "#FFFFFF"))];
+    if (params.backgroundColor) screen.fills = [makeSolidPaint(String(params.backgroundColor))];
   } else {
     const parent = await getParentNode(params.parentId);
     screen = figma.createFrame();
@@ -1553,48 +1832,121 @@ async function requireSceneNodes(nodeIds: string[]) {
   return Promise.all(nodeIds.map(requireSceneNode));
 }
 
+/** nodeId and nodeIds together, without duplicates. */
 function getNodeIds(params: Record<string, unknown>) {
-  if (Array.isArray(params.nodeIds)) return params.nodeIds.map((id) => normalizeNodeId(String(id)));
-  if (typeof params.nodeId === "string" && params.nodeId) return [normalizeNodeId(params.nodeId)];
-  return [];
+  const ids = Array.isArray(params.nodeIds) ? params.nodeIds.map((id) => normalizeNodeId(String(id))) : [];
+  if (typeof params.nodeId === "string" && params.nodeId) ids.unshift(normalizeNodeId(params.nodeId));
+  return Array.from(new Set(ids));
 }
 
+type SearchReport = Partial<Omit<PageSearchReport, "reason" | "truncated">> & {
+  truncated: boolean;
+  reason?: PageSearchReport["reason"] | "nodeError";
+  errors?: Array<{ nodeId: string; error: string }>;
+};
+
 /**
- * Runs visit on the search roots: nodeId → that node; scope "document" → every page (or
- * pageIds), loaded and searched one at a time; otherwise the current page. visit returns
- * true once it has enough results. A document search stops at its time budget and says
- * which pages it did not search.
+ * Runs visit on the search roots: nodeId/nodeIds → those nodes; scope "document" → every page
+ * (or pageIds), loaded and searched one at a time; otherwise the current page. visit reports
+ * done once it has enough results, and more if it left matches out. truncated says whether the
+ * result is incomplete, reason why.
  */
 async function runSearch(
   params: Record<string, unknown>,
   command: string,
-  visit: (root: BaseNode) => Promise<boolean> | boolean
-): Promise<PageSearchReport | undefined> {
-  const skipInvisible = params.skipInvisibleInstanceChildren === true;
-  const previousSkip = (figma as any).skipInvisibleInstanceChildren;
-  if (skipInvisible) (figma as any).skipInvisibleInstanceChildren = true;
+  visit: (root: BaseNode) => Promise<VisitResult> | VisitResult
+): Promise<SearchReport> {
+  const nodeIds = getNodeIds(params);
+  const pageIds = Array.isArray(params.pageIds) ? Array.from(new Set(params.pageIds.map((id) => normalizeNodeId(String(id))))) : null;
+  if (nodeIds.length > 0) {
+    if (pageIds) throw new Error("Give nodeId/nodeIds or pageIds, not both.");
+    const report: SearchReport = { truncated: false };
+    const failures: unknown[] = [];
+    for (const nodeId of nodeIds) {
+      let root: BaseNode;
+      try {
+        root = await requireNode(nodeId);
+      } catch (error) {
+        failures.push(error);
+        report.errors = [...(report.errors || []), { nodeId, error: errorText(error) }];
+        report.truncated = true;
+        report.reason = "nodeError";
+        continue;
+      }
+      if (visitOutcome(await visit(root)).more) {
+        report.truncated = true;
+        report.reason = "limit";
+        break;
+      }
+    }
+    if (failures.length === nodeIds.length) throw joinErrors(failures);
+    return report;
+  }
+  if (params.scope === "document" || pageIds) {
+    const pages = figma.root.children.filter((page) => !pageIds || pageIds.includes(page.id));
+    if (pageIds && pages.length === 0) throw new Error(`None of pageIds were found: ${pageIds.join(", ")}`);
+    const timeBudgetMs = params.timeBudgetMs == null ? undefined : clamp(Number(params.timeBudgetMs), 1000, 600000);
+    const report = await searchPages(pages as any, (page) => visit(page as unknown as BaseNode), { timeBudgetMs, command });
+    for (const id of pageIds || []) {
+      if (pages.some((page) => page.id === id)) continue;
+      report.skippedPages.push({ id, reason: "page not found" });
+      report.truncated = true;
+      report.reason = report.reason ?? "pageNotFound";
+    }
+    return report;
+  }
+  markPageLoaded(figma.currentPage.id);
+  const { more } = visitOutcome(await visit(figma.currentPage));
+  return more ? { truncated: true, reason: "limit" } : { truncated: false };
+}
+
+/** findMatches, leaving out hidden layers of instances when the request says so. */
+function findUnder(root: BaseNode, match: Match, params: Record<string, unknown>) {
+  return skippingHidden(root, params, () => findMatches(root as any, match)) || [];
+}
+
+/**
+ * Runs a synchronous search with figma.skipInvisibleInstanceChildren set as requested. The
+ * setting is global to the plugin, so it is restored before anything else can run: held across
+ * an await, it leaked into requests running at the same time and could stay on for good.
+ */
+function skippingHidden<T>(root: BaseNode, params: Record<string, unknown>, search: () => T): T | undefined {
+  if (params.skipInvisibleInstanceChildren !== true) return search();
+  if (isHidden(root) && isInsideInstance(root)) return undefined; // cannot be read at all while the setting is on
+  const settings = figma as any;
+  const previous = settings.skipInvisibleInstanceChildren;
+  settings.skipInvisibleInstanceChildren = true;
   try {
-    if (typeof params.nodeId === "string" && params.nodeId) {
-      await visit(await requireNode(params.nodeId));
-      return undefined;
-    }
-    const pageIds = Array.isArray(params.pageIds) ? new Set(params.pageIds.map((id) => normalizeNodeId(String(id)))) : null;
-    if (params.scope === "document" || pageIds) {
-      const pages = figma.root.children.filter((page) => !pageIds || pageIds.has(page.id));
-      if (pageIds && pages.length === 0) throw new Error(`None of pageIds were found: ${Array.from(pageIds).join(", ")}`);
-      const timeBudgetMs = params.timeBudgetMs == null ? undefined : clamp(Number(params.timeBudgetMs), 1000, 600000);
-      return searchPages(pages as any, (page) => visit(page as unknown as BaseNode), { timeBudgetMs, command });
-    }
-    markPageLoaded(figma.currentPage.id);
-    await visit(figma.currentPage);
-    return undefined;
+    return search();
   } finally {
-    if (skipInvisible) (figma as any).skipInvisibleInstanceChildren = previousSkip;
+    settings.skipInvisibleInstanceChildren = previous;
   }
 }
 
-function typeSet(value: unknown) {
-  return Array.isArray(value) && value.length > 0 ? new Set(value.map(String)) : null;
+function isInsideInstance(node: BaseNode) {
+  for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === "INSTANCE") return true;
+  return false;
+}
+
+function pageOf(node: BaseNode): PageNode | undefined {
+  for (let current: BaseNode | null = node; current; current = current.parent) if (current.type === "PAGE") return current as PageNode;
+  return undefined;
+}
+
+const NODE_TYPES = new Set([
+  "BOOLEAN_OPERATION", "CODE_BLOCK", "COMPONENT", "COMPONENT_SET", "CONNECTOR", "ELLIPSE", "EMBED", "FRAME", "GROUP", "HIGHLIGHT",
+  "INSTANCE", "INTERACTIVE_SLIDE_ELEMENT", "LINE", "LINK_UNFURL", "MEDIA", "POLYGON", "RECTANGLE", "SECTION", "SHAPE_WITH_TEXT",
+  "SLICE", "SLIDE", "SLIDE_GRID", "SLIDE_ROW", "SLOT", "STAMP", "STAR", "STICKY", "TABLE", "TABLE_CELL", "TEXT", "TEXT_PATH",
+  "TRANSFORM_GROUP", "VECTOR", "WASHI_TAPE", "WIDGET"
+]);
+
+/** Node types in Figma's spelling ("frame" → FRAME). An unknown type is an error, not an empty result. */
+function nodeTypes(value: unknown) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const types = value.map((type) => String(type).trim().toUpperCase());
+  const unknown = types.filter((type) => !NODE_TYPES.has(type));
+  if (unknown.length > 0) throw new Error(`Unknown node type: ${unknown.join(", ")}. Known types: ${Array.from(NODE_TYPES).join(", ")}.`);
+  return new Set(types);
 }
 
 async function getParentNode(parentId: unknown) {
@@ -1611,17 +1963,17 @@ async function getNodesFromParamsOrSelection(params: Record<string, unknown>) {
 }
 
 async function getNodesForMeasurement(params: Record<string, unknown>) {
-  if (Array.isArray(params.nodeIds) && params.nodeIds.length > 0) return requireSceneNodes(getNodeIds(params));
-  if (typeof params.nodeId === "string" && params.nodeId) {
-    const node = await requireSceneNode(params.nodeId);
-    if ("children" in node) return [...node.children].filter((child) => "remove" in child) as SceneNode[];
-    return [node];
-  }
-  return [...figma.currentPage.selection] as SceneNode[];
+  const nodeIds = getNodeIds(params);
+  if (nodeIds.length === 0) return [...figma.currentPage.selection] as SceneNode[];
+  const nodes = await requireSceneNodes(nodeIds);
+  // A single node: measure its children.
+  if (!Array.isArray(params.nodeIds) && "children" in nodes[0]) return [...(nodes[0] as FrameNode).children] as SceneNode[];
+  return nodes;
 }
 
+/** Bounds in page coordinates: x and y of the node itself are relative to its parent. */
 function requireBounds(node: SceneNode) {
-  const bounds = getBounds(node);
+  const bounds = getAbsoluteBounds(node) || getBounds(node);
   if (!bounds) throw new Error(`Node ${node.id} does not have measurable bounds.`);
   return bounds;
 }
@@ -1641,10 +1993,7 @@ function distance(a: { x: number; y: number }, b: { x: number; y: number }) {
 }
 
 async function makeTextNode(params: Record<string, unknown>) {
-  const fontName = await loadFontWithFallback({
-    family: String(params.fontFamily || "Inter"),
-    style: String(params.fontStyle || "Regular")
-  });
+  const fontName = await loadRequestedFont(params);
   const text = figma.createText();
   text.fontName = fontName;
   text.fontSize = Number(params.fontSize ?? 16);
@@ -1775,19 +2124,16 @@ function normalizeNodeId(nodeId: string) {
 
 function makeSolidPaint(colorInput: string, opacity?: number): SolidPaint {
   const { r, g, b, a } = hexToRgba(colorInput);
-  const paint: SolidPaint = { type: "SOLID", color: { r, g, b } };
   const finalOpacity = opacity == null ? a : opacity;
-  if (finalOpacity !== 1) paint.opacity = finalOpacity;
-  return paint;
+  return { type: "SOLID", color: { r, g, b }, ...(finalOpacity !== 1 ? { opacity: finalOpacity } : {}) };
 }
 
 function hexToRgba(hex: string) {
-  const clean = hex.replace("#", "");
-  const value = Number.parseInt(clean.length === 3 ? clean.split("").map((char) => char + char).join("") : clean, 16);
-  if (clean.length === 8) {
-    return { r: ((value >> 24) & 255) / 255, g: ((value >> 16) & 255) / 255, b: ((value >> 8) & 255) / 255, a: (value & 255) / 255 };
-  }
-  return { r: ((value >> 16) & 255) / 255, g: ((value >> 8) & 255) / 255, b: (value & 255) / 255, a: 1 };
+  const digits = hex.trim().replace(/^#/, "");
+  if (!/^(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(digits)) throw new Error(`Invalid color "${hex}". Use #rgb, #rgba, #rrggbb or #rrggbbaa.`);
+  const full = digits.length <= 4 ? digits.split("").map((char) => char + char).join("") : digits;
+  const channel = (index: number) => Number.parseInt(full.slice(index * 2, index * 2 + 2), 16) / 255;
+  return { r: channel(0), g: channel(1), b: channel(2), a: full.length === 8 ? channel(3) : 1 };
 }
 
 function applyAutoLayout(frame: AnyNode, params: Record<string, unknown>) {
@@ -1803,18 +2149,37 @@ function applyAutoLayout(frame: AnyNode, params: Record<string, unknown>) {
   if (params.layoutWrap) frame.layoutWrap = params.layoutWrap;
 }
 
-async function loadFontWithFallback(fontName: FontName) {
-  try {
-    await figma.loadFontAsync(fontName);
-    return fontName;
-  } catch {
-    const fallback = { family: "Inter", style: "Regular" };
-    await figma.loadFontAsync(fallback);
-    return fallback;
+/** Loads every font an existing text uses, which Figma needs before an edit. Never swaps in another font. */
+async function loadExistingFonts(text: TextNode) {
+  const fonts = isMixed(text.fontName) && typeof text.getRangeAllFontNames === "function"
+    ? text.getRangeAllFontNames(0, text.characters.length)
+    : fontsOf(text);
+  if (fonts.length === 0) throw new Error(`Could not read the fonts of text ${text.id}; it was not changed.`);
+  for (const fontName of fonts) {
+    try {
+      await figma.loadFontAsync(fontName);
+    } catch {
+      throw new Error(`Font "${fontName.family} ${fontName.style}" of text ${text.id} is not available, so the text was not changed. Install the font or change it in Figma first.`);
+    }
   }
 }
 
+/** The font for new text: Inter Regular unless one was asked for. A requested font that is missing is an error. */
+async function loadRequestedFont(params: Record<string, unknown>): Promise<FontName> {
+  const fontName = { family: String(params.fontFamily || "Inter"), style: String(params.fontStyle || "Regular") };
+  try {
+    await figma.loadFontAsync(fontName);
+  } catch {
+    throw new Error(`Font "${fontName.family} ${fontName.style}" is not available. figma_get_fonts with includeAvailable: true lists the fonts and their exact style names.`);
+  }
+  return fontName;
+}
+
 function serializeStyle(style: any) {
+  const field = (name: string, ...defaults: unknown[]) => {
+    const value = safe(() => style[name]);
+    return value === undefined || value === null || defaults.includes(value) ? undefined : value;
+  };
   return {
     id: style.id,
     key: style.key,
@@ -1824,6 +2189,12 @@ function serializeStyle(style: any) {
     paints: style.paints ? serializePaints(style.paints) : undefined,
     fontName: style.fontName || undefined,
     fontSize: style.fontSize || undefined,
+    lineHeight: field("lineHeight"),
+    letterSpacing: field("letterSpacing"),
+    textCase: field("textCase", "ORIGINAL"),
+    textDecoration: field("textDecoration", "NONE"),
+    paragraphSpacing: field("paragraphSpacing", 0),
+    paragraphIndent: field("paragraphIndent", 0),
     effects: style.effects || undefined,
     layoutGrids: style.layoutGrids || undefined
   };
@@ -1860,23 +2231,31 @@ async function getLocalStyles(kind: "Paint" | "Text" | "Effect" | "Grid") {
   return [];
 }
 
-async function findStyle(params: Record<string, unknown>) {
+/** By id (or key) when one is given, otherwise by name. types limits the search to those style types. */
+async function findStyle(params: Record<string, unknown>, types?: string[]): Promise<any> {
   const id = String(params.styleId || params.id || "");
   const name = String(params.styleName || params.name || "");
+  const accepts = (style: any) => !types || types.includes(style.type);
   const styles = [
     ...(await getLocalStyles("Paint")),
     ...(await getLocalStyles("Text")),
     ...(await getLocalStyles("Effect")),
     ...(await getLocalStyles("Grid"))
-  ];
-  return styles.find((style: any) => style.id === id || style.key === id || (name && style.name === name));
+  ].filter(accepts);
+  if (id) {
+    const local = styles.find((style: any) => style.id === id || style.key === id);
+    if (local) return local;
+    // Not local: a library style already used in this file.
+    const remote = await Promise.resolve(figma.getStyleByIdAsync(id)).catch(() => null);
+    return remote && accepts(remote) ? remote : undefined;
+  }
+  const named = name ? styles.filter((style: any) => style.name === name) : [];
+  if (named.length > 1) throw new Error(`${named.length} styles are named "${name}"; pass styleId: ${named.map((style: any) => `${style.id} (${style.type})`).join(", ")}`);
+  return named[0];
 }
 
 function inferStyleType(style: any) {
-  if ("fontName" in style) return "text";
-  if ("effects" in style) return "effect";
-  if ("layoutGrids" in style) return "grid";
-  return "paint";
+  return String(style.type).toLowerCase();
 }
 
 function getVariablesApi() {
@@ -1896,24 +2275,38 @@ async function callMaybeAsync(api: any, methodBase: string) {
   return [];
 }
 
+/** The collection with this id or name. Without one, the file's only collection; never a guess between several. */
 async function getVariableCollection(idOrName: string) {
   const api = requireVariablesApi();
   const collections = await callMaybeAsync(api, "getLocalVariableCollections");
-  const collection = collections.find((item: any) => item.id === idOrName || item.name === idOrName) || collections[0];
-  if (!collection) throw new Error("Variable collection not found.");
-  return collection;
+  const list = () => collections.map((item: any) => `${item.name} (${item.id})`).join(", ") || "none";
+  if (!idOrName) {
+    if (collections.length === 1) return collections[0];
+    throw new Error(`Give collectionId or collectionName. Collections: ${list()}`);
+  }
+  const byId = collections.find((item: any) => item.id === idOrName);
+  if (byId) return byId;
+  const named = collections.filter((item: any) => item.name === idOrName);
+  if (named.length === 0) throw new Error(`Variable collection not found: ${idOrName}. Collections: ${list()}`);
+  if (named.length > 1) throw new Error(`${named.length} collections are named "${idOrName}"; pass collectionId: ${named.map((item: any) => item.id).join(", ")}`);
+  return named[0];
 }
 
-async function getVariable(idOrName: string) {
+async function getVariable(idOrName: string, collectionId?: string) {
   const api = requireVariablesApi();
-  if (idOrName && typeof api.getVariableByIdAsync === "function") {
-    const variable = await api.getVariableByIdAsync(idOrName);
-    if (variable) return variable;
-  }
+  if (!idOrName) throw new Error("variableId or variableName is required.");
+  const inCollection = (item: any) => !collectionId || item.variableCollectionId === collectionId;
   const variables = await callMaybeAsync(api, "getLocalVariables");
-  const variable = variables.find((item: any) => item.id === idOrName || item.name === idOrName);
-  if (!variable) throw new Error("Variable not found.");
-  return variable;
+  const byId = variables.find((item: any) => item.id === idOrName)
+    || (idOrName.startsWith("VariableID:") && typeof api.getVariableByIdAsync === "function" ? await api.getVariableByIdAsync(idOrName) : null);
+  if (byId) {
+    if (!inCollection(byId)) throw new Error(`Variable ${idOrName} is not in the given collection.`);
+    return byId;
+  }
+  const named = variables.filter((item: any) => item.name === idOrName && inCollection(item));
+  if (named.length === 0) throw new Error(`Variable not found: ${idOrName}`);
+  if (named.length > 1) throw new Error(`${named.length} variables are named "${idOrName}"; pass variableId: ${named.map((item: any) => item.id).join(", ")}`);
+  return named[0];
 }
 
 function parseVariableValue(value: unknown, type: string) {
@@ -1921,26 +2314,43 @@ function parseVariableValue(value: unknown, type: string) {
     const { r, g, b, a } = hexToRgba(value);
     return { r, g, b, a };
   }
+  if (type === "FLOAT" && typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  if (type === "BOOLEAN" && (value === "true" || value === "false")) return value === "true";
   return value;
 }
 
+/** Accepts hex colors (as the read tools return them) and fills in the fields Figma requires. */
 function parseEffects(value: unknown): Effect[] {
-  if (Array.isArray(value)) return value as Effect[];
-  return [];
+  if (!Array.isArray(value)) return [];
+  return value.map((effect: Record<string, unknown>) => {
+    const out: Record<string, unknown> = { visible: true, ...effect };
+    if (typeof out.color === "string") out.color = hexToRgbaPaint(out.color);
+    if (out.type === "DROP_SHADOW" || out.type === "INNER_SHADOW") {
+      out.offset = out.offset ?? { x: 0, y: 0 };
+      out.radius = out.radius ?? 0;
+      out.blendMode = out.blendMode ?? "NORMAL";
+    }
+    return out as unknown as Effect;
+  });
 }
 
+/** Figma refuses a grid with fields that do not belong to its pattern or alignment, so only those are written. */
 function parseLayoutGrid(params: Record<string, unknown>): LayoutGrid {
   const pattern = String(params.pattern || "COLUMNS");
-  return {
-    pattern: pattern as any,
-    sectionSize: Number(params.sectionSize || 8),
+  const grid: Record<string, unknown> = {
+    pattern,
     visible: params.visible !== false,
-    color: hexToRgbaPaint(String(params.color || "#FF000033")),
-    alignment: String(params.alignment || "MIN") as any,
-    gutterSize: Number(params.gutterSize || 0),
-    offset: Number(params.offset || 0),
-    count: Number(params.count || 5)
-  } as LayoutGrid;
+    color: hexToRgbaPaint(String(params.color || "#FF000033"))
+  };
+  const sectionSize = Number(params.sectionSize || 8);
+  if (pattern === "GRID") return { ...grid, sectionSize } as unknown as LayoutGrid;
+  const alignment = String(params.alignment || "MIN");
+  grid.alignment = alignment;
+  grid.gutterSize = Number(params.gutterSize || 0);
+  grid.count = Number(params.count || 5);
+  if (alignment !== "STRETCH") grid.sectionSize = sectionSize;
+  if (alignment !== "CENTER") grid.offset = Number(params.offset || 0);
+  return grid as unknown as LayoutGrid;
 }
 
 function hexToRgbaPaint(color: string) {
@@ -1948,12 +2358,21 @@ function hexToRgbaPaint(color: string) {
   return { r, g, b, a };
 }
 
+/** By pageId when given, otherwise by name. A name shared by several pages (separators such as "———") is refused. */
 function findPage(params: Record<string, unknown>) {
-  const pageId = String(params.pageId || "");
+  const pages = figma.root.children;
+  if (params.pageId) {
+    const pageId = normalizeNodeId(String(params.pageId));
+    const page = pages.find((candidate) => candidate.id === pageId);
+    if (!page) throw new Error(`Page not found: ${pageId}`);
+    return page;
+  }
   const pageName = String(params.pageName || params.name || "");
-  const page = figma.root.children.find((candidate) => candidate.id === pageId || (!!pageName && candidate.name === pageName));
-  if (!page) throw new Error("Page not found.");
-  return page;
+  if (!pageName) throw new Error("pageId or pageName is required.");
+  const named = pages.filter((candidate) => candidate.name === pageName);
+  if (named.length === 0) throw new Error(`Page not found: ${pageName}`);
+  if (named.length > 1) throw new Error(`${named.length} pages are named "${pageName}"; pass pageId: ${named.map((page) => page.id).join(", ")}`);
+  return named[0];
 }
 
 async function setCurrentPage(page: PageNode) {
@@ -1976,8 +2395,8 @@ async function mutateNodes(
       results.push({ nodeId: node.id, nodeName: node.name, ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (select) figma.currentPage.selection = nodes;
-  figma.commitUndo();
+  if (select) selectAndCommit(nodes);
+  else figma.commitUndo();
   return { type, count: results.length, results };
 }
 
@@ -1991,9 +2410,17 @@ function setNodePositionAndSize(node: AnyNode, params: Record<string, unknown>, 
   if (typeof node.resize === "function") node.resize(Number(params.width ?? defaultWidth), Number(params.height ?? defaultHeight));
 }
 
+/** Selects the changed nodes. Only nodes on the open page can be selected, and the change is already made: selecting never fails it. */
 function selectAndCommit(nodes: SceneNode[], zoom = false) {
-  figma.currentPage.selection = nodes;
-  if (zoom) figma.viewport.scrollAndZoomIntoView(nodes);
+  const here = nodes.filter((node) => pageOf(node)?.id === figma.currentPage.id);
+  if (here.length > 0) {
+    try {
+      figma.currentPage.selection = here;
+      if (zoom) figma.viewport.scrollAndZoomIntoView(here);
+    } catch (error) {
+      console.warn("[open-figma-mcp] could not select the changed nodes:", error);
+    }
+  }
   figma.commitUndo();
 }
 

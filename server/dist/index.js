@@ -24805,15 +24805,25 @@ var Deadline = class {
 };
 
 // server/src/bridge.ts
+var PLUGIN_REPLACED = 4001;
+var REPLACED_MESSAGE = "The Figma plugin was opened in another file (or reopened) and that window took over the bridge. Check figma_status for the connected file, then retry.";
+function isAllowedOrigin(origin) {
+  return origin === void 0 || origin === "null" || origin === "https://www.figma.com";
+}
 var FigmaBridge = class _FigmaBridge {
   constructor(port2, host) {
     this.port = port2;
     this.host = host;
     this.wss = new import_websocket_server.default({
       server: this.httpServer,
-      maxPayload: 100 * 1024 * 1024
+      maxPayload: 100 * 1024 * 1024,
+      verifyClient: ({ origin, req }) => {
+        const allowed = isAllowedOrigin(req.headers.origin ?? origin);
+        if (!allowed) console.error(`[open-figma-mcp] refused a connection from ${req.headers.origin ?? origin}`);
+        return allowed;
+      }
     });
-    this.wss.on("connection", (socket) => this.handleConnection(socket));
+    this.wss.on("connection", (socket, req) => this.handleConnection(socket, req.headers.origin !== void 0));
     this.wss.on("error", (err) => {
       const code = err.code;
       if (code === "EADDRINUSE") return;
@@ -24823,7 +24833,7 @@ var FigmaBridge = class _FigmaBridge {
   httpServer = createServer((req, res) => {
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
-        "access-control-allow-origin": "*",
+        "access-control-allow-origin": "null",
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "*"
       });
@@ -24832,7 +24842,7 @@ var FigmaBridge = class _FigmaBridge {
     }
     if (req.url === "/health") {
       res.writeHead(200, {
-        "access-control-allow-origin": "*",
+        "access-control-allow-origin": "null",
         "content-type": "application/json"
       });
       res.end(JSON.stringify({ ok: true, service: "open-figma-mcp", mode: "owner", peers: this.peers.size, plugin: this.plugin?.readyState === import_websocket.default.OPEN }));
@@ -24915,9 +24925,11 @@ var FigmaBridge = class _FigmaBridge {
     this.wss.close();
     this.httpServer.close();
   }
-  handleConnection(socket) {
+  /** @param fromBrowser The connection has an Origin header: it can be the plugin, never a peer that sends commands. */
+  handleConnection(socket, fromBrowser) {
     let role = "unknown";
     let peerId = null;
+    socket.on("error", (err) => console.error("[open-figma-mcp] socket error:", err.message));
     socket.on("message", (raw) => {
       const text = raw.toString();
       let message;
@@ -24927,6 +24939,11 @@ var FigmaBridge = class _FigmaBridge {
         return;
       }
       if (role === "unknown") {
+        if (fromBrowser && (message.role === "mcp_peer" || message.command)) {
+          console.error("[open-figma-mcp] refused commands from a browser connection");
+          socket.close(1008, "only the Figma plugin may connect from a browser");
+          return;
+        }
         if (message.type === "register" && (message.role === "plugin" || message.role === "mcp_peer")) {
           role = message.role;
           if (role === "plugin") this.attachPlugin(socket);
@@ -24944,7 +24961,7 @@ var FigmaBridge = class _FigmaBridge {
         }
       }
       if (role === "plugin") {
-        this.handlePluginMessage(message);
+        if (this.plugin === socket) this.handlePluginMessage(message);
       } else if (role === "mcp_peer" && peerId) {
         this.handlePeerMessage(peerId, message);
       }
@@ -24952,6 +24969,7 @@ var FigmaBridge = class _FigmaBridge {
     socket.on("close", () => {
       if (role === "plugin" && this.plugin === socket) {
         this.plugin = null;
+        this.lastPluginStatus = null;
         console.error("[open-figma-mcp] Figma plugin disconnected");
         this.rejectAllOwnPending("Figma plugin disconnected.");
         this.rejectAllRoutedPending("Figma plugin disconnected.");
@@ -24964,7 +24982,12 @@ var FigmaBridge = class _FigmaBridge {
   attachPlugin(socket) {
     if (this.plugin && this.plugin !== socket && this.plugin.readyState === import_websocket.default.OPEN) {
       console.error("[open-figma-mcp] replacing existing Figma plugin connection");
-      this.plugin.close(1e3, "replaced by newer Figma plugin connection");
+      const replaced = this.plugin;
+      this.plugin = null;
+      this.lastPluginStatus = null;
+      this.rejectAllOwnPending(REPLACED_MESSAGE);
+      this.rejectAllRoutedPending(REPLACED_MESSAGE);
+      replaced.close(PLUGIN_REPLACED, "replaced by newer Figma plugin connection");
     }
     this.plugin = socket;
     console.error(`[open-figma-mcp] Figma plugin connected on ws://${this.host}:${this.port}/ws`);
@@ -25198,7 +25221,7 @@ var BridgeClient = class {
     };
   }
   async request(command, params = {}, timeoutMs = 3e4) {
-    await this.connectionPromise;
+    await this.waitForConnection(timeoutMs);
     if (!this.socket || this.socket.readyState !== import_websocket.default.OPEN) {
       throw new Error("Open Figma MCP bridge owner is not reachable.");
     }
@@ -25219,6 +25242,22 @@ var BridgeClient = class {
         reject(error2 instanceof Error ? error2 : new Error(String(error2)));
       }
     });
+  }
+  /** The first connection can hang when something other than this server holds the port. */
+  async waitForConnection(timeoutMs) {
+    if (this.connectedOnce) return;
+    const waitMs = Math.min(timeoutMs, 1e4);
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(
+        `No open-figma-mcp bridge answered on ${this.host}:${this.port} within ${Math.round(waitMs / 1e3)} s. Another program may be using the port; set FIGMA_MCP_PORT.`
+      )), waitMs);
+    });
+    try {
+      await Promise.race([this.connectionPromise, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   close() {
     this.disposed = true;
@@ -25259,6 +25298,7 @@ var BridgeClient = class {
     ws.on("close", () => {
       this.socket = null;
       this.pluginAlive = false;
+      this.lastPluginStatus = null;
       this.rejectAllPending("Bridge owner connection closed.");
       if (this.disposed) return;
       const retry = () => {
@@ -25297,6 +25337,7 @@ var BridgeClient = class {
     }
     if (message.type === "plugin_disconnected") {
       this.pluginAlive = false;
+      this.lastPluginStatus = null;
       return;
     }
     if (message.type === "progress") {
@@ -25431,7 +25472,7 @@ var ScreenRegistryStore = class {
   }
 };
 function normalizeScreenKey(key) {
-  return key.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return key.trim().normalize("NFC").toLowerCase().replace(/i\u0307/g, "i").replace(/ı/g, "i").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
 }
 function normalizeNodeId(nodeId) {
   return nodeId.includes(":") ? nodeId : nodeId.replace(/-/g, ":");
@@ -25450,7 +25491,7 @@ function jsonText(value) {
     content: [
       {
         type: "text",
-        text: JSON.stringify(value, null, 2)
+        text: JSON.stringify(value) ?? "null"
       }
     ]
   };
@@ -25461,7 +25502,8 @@ function registerTool(name, description, inputSchema, handler) {
     {
       title: name,
       description,
-      inputSchema
+      // strict: a misspelled or unsupported argument is an error, not silently ignored.
+      inputSchema: external_exports.object(inputSchema).strict()
     },
     async (args) => jsonText(await handler(args))
   );
@@ -25474,10 +25516,13 @@ function registerBridgeTool(spec) {
 }
 async function prepareBridgeArgs(args, screenTarget) {
   const next = { ...args };
-  for (const key of ["nodeId", "parentId", "componentId", "instanceId"]) {
+  for (const key of ["nodeId", "parentId", "componentId", "instanceId", "pageId"]) {
     if (typeof next[key] === "string") next[key] = normalizeNodeId(String(next[key]));
   }
-  if (Array.isArray(next.nodeIds)) next.nodeIds = next.nodeIds.map((id) => normalizeNodeId(String(id)));
+  for (const key of ["nodeIds", "pageIds"]) {
+    const ids = next[key];
+    if (Array.isArray(ids)) next[key] = ids.map((id) => normalizeNodeId(String(id)));
+  }
   const screenKey = typeof next.screenKey === "string" ? next.screenKey : void 0;
   if (screenKey && screenTarget !== "none") {
     const screen = await registryStore.findScreen(screenKey);
@@ -25489,7 +25534,7 @@ async function prepareBridgeArgs(args, screenTarget) {
 }
 var nodeSelector = {
   nodeId: external_exports.string().optional().describe("Figma node ID. Colon or URL hyphen format accepted."),
-  nodeIds: external_exports.array(external_exports.string()).optional().describe("Figma node IDs. Colon or URL hyphen format accepted."),
+  nodeIds: external_exports.array(external_exports.string()).min(1).optional().describe("Figma node IDs. Colon or URL hyphen format accepted. Together with nodeId, all of them are used."),
   screenKey: external_exports.string().optional()
 };
 var parentSelector = {
@@ -25502,7 +25547,8 @@ var positionSize = {
   width: external_exports.number().optional(),
   height: external_exports.number().optional()
 };
-var color = external_exports.string().regex(/^#[0-9a-fA-F]{3,8}$/).optional();
+var hexColor = external_exports.string().regex(/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/, "Use #rgb, #rgba, #rrggbb or #rrggbbaa.");
+var color = hexColor.optional();
 var fillStroke = {
   color,
   fillColor: color,
@@ -25523,9 +25569,13 @@ var pageSelector = {
 };
 var searchScope = external_exports.enum(["page", "document"]).optional().describe('Without nodeId: "page" (default) searches the current page, "document" loads and searches the pages one at a time. A document search that hits its time budget or limit returns what it found with truncated: true and lists searchedPages and skippedPages.');
 var documentSearch = {
-  pageIds: external_exports.array(external_exports.string()).optional().describe("Search only these pages (implies a page-by-page search)."),
+  pageIds: external_exports.array(external_exports.string()).min(1).optional().describe("Search only these pages (implies a page-by-page search). Not together with nodeId/nodeIds."),
   timeBudgetMs: external_exports.number().int().min(1e3).max(6e5).optional().describe("Page-by-page search: start no new page after this long (default 40000); the result is then partial."),
   skipInvisibleInstanceChildren: external_exports.boolean().optional().describe("Skip hidden layers inside instances while searching (faster on large files).")
+};
+var resultPaging = {
+  offset: external_exports.number().int().min(0).optional().describe("Skip this many matches; pass nextOffset from a truncated result to get the next part."),
+  includeHidden: external_exports.boolean().optional().describe("false leaves out layers that are not visible (hidden themselves or inside a hidden parent). Default true; such results carry hidden: true.")
 };
 var pageHint = {
   pageId: external_exports.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
@@ -25559,21 +25609,21 @@ var bridgeTools = [
   { name: "figma_get_pages", command: "get_pages", description: "List pages in the Figma document." },
   { name: "figma_get_selection", command: "get_selection", description: "Get the current Figma selection." },
   { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: external_exports.string(), depth: external_exports.number().int().min(0).max(6).optional(), ...pageHint }, timeoutMs: 12e4 },
-  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table.", inputSchema: { nodeIds: external_exports.array(external_exports.string()), depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 12e4 },
-  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds (and no nodeId) returns one tree per id. Same fields as figma_get_node.", inputSchema: { ...nodeSelector, depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 12e4 },
-  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or a node.", inputSchema: { query: external_exports.string().optional(), ...nodeSelector, scope: searchScope, ...documentSearch, types: external_exports.array(external_exports.string()).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 6e4 },
-  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
-  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under a node, screen, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, types: external_exports.array(external_exports.string()), limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table. A node that cannot be read comes back as { nodeId, error }.", inputSchema: { nodeIds: external_exports.array(external_exports.string()).min(1), depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 12e4 },
+  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds returns one tree per id. Same fields as figma_get_node. childCount marks a node whose children were left out by depth.", inputSchema: { ...nodeSelector, depth: external_exports.number().int().min(0).max(6).optional(), detail: external_exports.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 12e4 },
+  { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or one or more nodes. truncated: true means there are more matches (continue with nextOffset). Results name their page (see pages), parentId and absoluteBounds.", inputSchema: { query: external_exports.string().optional(), ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, types: external_exports.array(external_exports.string()).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under one or more nodes, a screen, the current page, or the whole document. truncated: true means there are more matches (continue with nextOffset). hidden: true marks text that is not visible.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, detail: external_exports.enum(["minimal", "compact"]).optional().describe("minimal returns only id and characters (and hidden); use it for large scans."), unique: external_exports.boolean().optional().describe("Return each distinct text once, with the first node's id and a count."), limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under one or more nodes, a screen, the current page, or the whole document. truncated: true means there are more matches (continue with nextOffset).", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, types: external_exports.array(external_exports.string()).min(1), limit: external_exports.number().int().min(1).max(2e3).optional() }, screenTarget: "node", timeoutMs: 6e4 },
   { name: "figma_get_reactions", command: "get_reactions", description: "Get prototype reactions for a node.", inputSchema: { nodeId: external_exports.string() } },
   { name: "figma_get_viewport", command: "get_viewport", description: "Get the current Figma viewport center and zoom." },
-  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or a node.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope, ...documentSearch, includeAvailable: external_exports.boolean().optional() }, timeoutMs: 6e4 },
+  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or one or more nodes, including every font of mixed text.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, includeAvailable: external_exports.boolean().optional() }, screenTarget: "node", timeoutMs: 6e4 },
   { name: "figma_get_styles", command: "get_styles", description: "List local paint, text, effect, and grid styles." },
-  { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List local variable collections and variables. With nodeId, instead lists every variable bound under that node, including library (remote) variables.", inputSchema: { nodeId: external_exports.string().optional() }, timeoutMs: 6e4 },
+  { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List local variable collections and variables. With nodeId, instead lists every variable bound under that node, including library (remote) variables. values gives the final value per mode (colors as hex, aliases followed to the end, with the alias names).", inputSchema: { nodeId: external_exports.string().optional() }, timeoutMs: 6e4 },
   { name: "figma_get_local_components", command: "get_local_components", description: "List components defined in this Figma file (all pages). Variants are grouped under their component set, with property definitions.", timeoutMs: 6e4 },
-  { name: "figma_get_annotations", command: "get_annotations", description: "List plugin-data annotations under a node, the current page, or the whole document.", inputSchema: { nodeId: external_exports.string().optional(), scope: searchScope, ...documentSearch }, timeoutMs: 6e4 },
+  { name: "figma_get_annotations", command: "get_annotations", description: "List Figma annotations (Dev Mode notes) and plugin-data annotations under one or more nodes, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch }, screenTarget: "node", timeoutMs: 6e4 },
   { name: "figma_export_tokens", command: "export_tokens", description: "Export local styles and variables as design tokens." },
   { name: "figma_get_libraries", command: "get_libraries", description: "Get local components, styles, variables, fonts, pages, and file metadata.", inputSchema: { nodeId: external_exports.string().optional(), includeAvailableFonts: external_exports.boolean().optional() }, timeoutMs: 6e4 },
-  { name: "figma_search_design_system", command: "search_design_system", description: "Search local components, styles, variables, fonts, and pages.", inputSchema: { query: external_exports.string().optional(), types: external_exports.array(designSystemType).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, timeoutMs: 6e4 },
+  { name: "figma_search_design_system", command: "search_design_system", description: "Search local components, styles, variables, fonts (of the current page), and pages. Only the requested types are collected; matches gives the full count per type when the limit cuts results.", inputSchema: { query: external_exports.string().optional(), types: external_exports.array(designSystemType).optional(), limit: external_exports.number().int().min(1).max(500).optional() }, timeoutMs: 6e4 },
   { name: "figma_create_frame", command: "create_frame", description: "Create a frame on the current page or inside a registered screen.", inputSchema: { ...parentSelector, ...positionSize, name: external_exports.string().optional(), fillColor: color, layoutMode: external_exports.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional(), paddingTop: external_exports.number().optional(), paddingRight: external_exports.number().optional(), paddingBottom: external_exports.number().optional(), paddingLeft: external_exports.number().optional(), itemSpacing: external_exports.number().optional(), primaryAxisAlignItems: external_exports.string().optional(), counterAxisAlignItems: external_exports.string().optional() }, screenTarget: "parent" },
   { name: "figma_create_rectangle", command: "create_rectangle", description: "Create a rectangle on the current page or inside a registered screen.", inputSchema: { ...parentSelector, ...positionSize, name: external_exports.string().optional(), fillColor: color, cornerRadius: external_exports.number().optional() }, screenTarget: "parent" },
   { name: "figma_create_ellipse", command: "create_ellipse", description: "Create an ellipse on the current page or inside a registered screen.", inputSchema: { ...parentSelector, ...positionSize, name: external_exports.string().optional(), fillColor: color }, screenTarget: "parent" },
@@ -25599,7 +25649,7 @@ var bridgeTools = [
   { name: "figma_reorder_nodes", command: "reorder_nodes", description: "Reorder one or more nodes within their parent.", inputSchema: { ...nodeSelector, order: external_exports.enum(["bringToFront", "sendToBack", "bringForward", "sendBackward"]) }, screenTarget: "node" },
   { name: "figma_set_blend_mode", command: "set_blend_mode", description: "Set blend mode on one or more nodes.", inputSchema: { ...nodeSelector, blendMode: external_exports.string() }, screenTarget: "node" },
   { name: "figma_set_constraints", command: "set_constraints", description: "Set horizontal and vertical constraints on one or more nodes.", inputSchema: { ...nodeSelector, horizontal: external_exports.string().optional(), vertical: external_exports.string().optional() }, screenTarget: "node" },
-  { name: "figma_measure_spacing", command: "measure_spacing", description: "Measure bounds, gaps, overlaps, and alignment deltas for selected or provided nodes.", inputSchema: { ...nodeSelector, includeOverlaps: external_exports.boolean().optional() }, screenTarget: "node", timeoutMs: 6e4 },
+  { name: "figma_measure_spacing", command: "measure_spacing", description: "Measure bounds, gaps, overlaps, and alignment deltas for selected or provided nodes. Everything except bounds (relative to the parent) is in absolute page coordinates.", inputSchema: { ...nodeSelector, includeOverlaps: external_exports.boolean().optional() }, screenTarget: "node", timeoutMs: 6e4 },
   { name: "figma_align_distribute", command: "align_distribute", description: "Align and/or distribute selected or provided nodes.", inputSchema: { ...nodeSelector, align: external_exports.enum(["left", "centerX", "right", "top", "centerY", "bottom"]).optional(), distribute: external_exports.enum(["horizontal", "vertical"]).optional(), spacing: external_exports.number().optional() }, screenTarget: "node" },
   { name: "figma_set_layout_grid", command: "set_layout_grid", description: "Apply a layout grid directly to a frame, component, or instance.", inputSchema: { ...nodeSelector, pattern: external_exports.enum(["COLUMNS", "ROWS", "GRID"]).optional(), count: external_exports.number().int().min(1).max(100).optional(), sectionSize: external_exports.number().optional(), gutterSize: external_exports.number().optional(), margin: external_exports.number().optional(), offset: external_exports.number().optional(), color, alignment: external_exports.string().optional(), visible: external_exports.boolean().optional() }, screenTarget: "node" },
   { name: "figma_reparent_nodes", command: "reparent_nodes", description: "Move one or more nodes under a new parent.", inputSchema: { ...nodeSelector, parentId: external_exports.string() } },
@@ -25613,11 +25663,11 @@ var bridgeTools = [
   { name: "figma_update_paint_style", command: "update_paint_style", description: "Update a local paint style.", inputSchema: { ...styleSelector, color, fillColor: color, opacity: external_exports.number().optional() } },
   { name: "figma_delete_style", command: "delete_style", description: "Delete a local style.", inputSchema: styleSelector },
   { name: "figma_apply_style_to_node", command: "apply_style_to_node", description: "Apply a local style to a node.", inputSchema: { nodeId: external_exports.string(), ...styleSelector, styleType: external_exports.string().optional() } },
-  { name: "figma_bind_variable_to_node", command: "bind_variable_to_node", description: "Bind a variable to a node property.", inputSchema: { nodeId: external_exports.string(), variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), field: external_exports.string().optional(), property: external_exports.string().optional() } },
+  { name: "figma_bind_variable_to_node", command: "bind_variable_to_node", description: "Bind a variable to a node property. field: fills (default) or strokes for a color variable, otherwise a bindable field such as itemSpacing, paddingLeft, cornerRadius, width, opacity, visible, fontSize.", inputSchema: { nodeId: external_exports.string(), variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), field: external_exports.string().optional(), property: external_exports.string().optional() } },
   { name: "figma_create_variable_collection", command: "create_variable_collection", description: "Create a local variable collection.", inputSchema: { name: external_exports.string() } },
   { name: "figma_add_variable_mode", command: "add_variable_mode", description: "Add a mode to a variable collection.", inputSchema: { collectionId: external_exports.string().optional(), collectionName: external_exports.string().optional(), modeName: external_exports.string().optional(), name: external_exports.string().optional() } },
   { name: "figma_create_variable", command: "create_variable", description: "Create a local variable.", inputSchema: { collectionId: external_exports.string().optional(), collectionName: external_exports.string().optional(), name: external_exports.string(), type: external_exports.string().optional(), resolvedType: external_exports.string().optional() } },
-  { name: "figma_set_variable_value", command: "set_variable_value", description: "Set a local variable value for a mode.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), collectionId: external_exports.string().optional(), modeId: external_exports.string().optional(), modeName: external_exports.string().optional(), value: external_exports.unknown() } },
+  { name: "figma_set_variable_value", command: "set_variable_value", description: "Set a local variable value for a mode.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), collectionId: external_exports.string().optional(), collectionName: external_exports.string().optional(), modeId: external_exports.string().optional(), modeName: external_exports.string().optional(), value: external_exports.unknown() } },
   { name: "figma_delete_variable", command: "delete_variable", description: "Delete a local variable.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional() } },
   { name: "figma_navigate_to_page", command: "navigate_to_page", description: "Set the current Figma page.", inputSchema: pageSelector },
   { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Figma gives each page load about 10 s; very large pages are retried. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 12e4 },
@@ -25638,9 +25688,9 @@ var bridgeTools = [
 for (const spec of bridgeTools) registerBridgeTool(spec);
 registerTool(
   "figma_export_frames_to_pdf",
-  "Export one or more nodes to PDF. If outputPath is provided, write files on disk.",
+  "Export one or more nodes to PDF, one file per node. If outputPath is provided, write files on disk (numbered by position in nodeIds) and list what was written and what failed.",
   {
-    nodeIds: external_exports.array(external_exports.string()),
+    nodeIds: external_exports.array(external_exports.string()).min(1),
     outputPath: external_exports.string().optional()
   },
   async (args) => {
@@ -25672,7 +25722,7 @@ registerTool(
     startY: external_exports.number().default(0),
     gap: external_exports.number().default(160),
     columns: external_exports.number().int().min(1).max(8).default(3),
-    fillColor: external_exports.string().regex(/^#[0-9a-fA-F]{6,8}$/).default("#FFFFFF"),
+    fillColor: hexColor.default("#FFFFFF"),
     screens: external_exports.array(
       external_exports.object({
         key: external_exports.string(),
@@ -25721,40 +25771,48 @@ async function saveScreenshots(args) {
       results.push({ index, success: false, error: "outputPath is required" });
       continue;
     }
-    const params = await prepareBridgeArgs({
-      nodeId: item.nodeId,
-      format: item.format || args.format || "PNG",
-      scale: item.scale || args.scale || 1
-    }, "none");
-    const response = await bridge.request("get_screenshot", params, 12e4);
-    const exportItem = response.exports?.[0];
-    if (!exportItem || !exportItem.base64) {
-      results.push({ index, nodeId: item.nodeId, outputPath, success: false, error: exportItem?.error || "No export returned" });
-      continue;
+    try {
+      const params = await prepareBridgeArgs({
+        nodeId: item.nodeId,
+        format: item.format || args.format || "PNG",
+        scale: item.scale || args.scale || 1
+      }, "none");
+      const response = await bridge.request("get_screenshot", params, 12e4);
+      const exportItem = response.exports?.[0];
+      if (!exportItem?.base64) throw new Error(exportItem?.error || "No export returned");
+      const written = await writeBase64File(exportItem.base64, outputPath);
+      results.push({ index, nodeId: exportItem.nodeId, nodeName: exportItem.nodeName, outputPath: written.path, bytesWritten: written.bytes, success: true });
+    } catch (error2) {
+      results.push({ index, nodeId: item.nodeId, outputPath, success: false, error: errorText(error2) });
     }
-    const written = await writeBase64File(exportItem.base64, outputPath);
-    results.push({ index, nodeId: exportItem.nodeId, nodeName: exportItem.nodeName, outputPath: written.path, bytesWritten: written.bytes, success: true });
   }
   const succeeded = results.filter((item) => item.success).length;
   return { total: results.length, succeeded, failed: results.length - succeeded, hasErrors: succeeded !== results.length, results };
 }
 async function writeExports(result, outputPath, extension2) {
-  const exports = (result.exports || []).filter((item) => typeof item.base64 === "string");
-  if (exports.length === 0) throw new Error((result.exports || []).find((item) => item.error)?.error || "No exports returned.");
-  if (exports.length === 1) {
-    const written2 = await writeBase64File(exports[0].base64, ensureExtension(outputPath, extension2));
-    return { ...result, written: [written2] };
-  }
+  const exports = result.exports || [];
+  if (exports.length === 0) throw new Error("No exports returned.");
   const resolved = resolveOutputPath(outputPath);
   const ext = path2.extname(resolved);
   const dir = ext ? path2.dirname(resolved) : resolved;
   const stem = ext ? path2.basename(resolved, ext) : "frame";
   const written = [];
+  const failed = [];
   for (let index = 0; index < exports.length; index += 1) {
-    const out = path2.join(dir, `${stem}-${String(index + 1).padStart(2, "0")}.${extension2}`);
-    written.push(await writeBase64File(exports[index].base64, out));
+    const { nodeId, nodeName, base64: base642, error: error2 } = exports[index];
+    const out = exports.length === 1 ? ensureExtension(outputPath, extension2) : path2.join(dir, `${stem}-${String(index + 1).padStart(2, "0")}.${extension2}`);
+    try {
+      if (typeof base642 !== "string") throw new Error(error2 || "No export returned.");
+      written.push({ nodeId, nodeName, ...await writeBase64File(base642, out) });
+    } catch (cause) {
+      failed.push({ nodeId, nodeName, error: errorText(cause) });
+    }
   }
-  return { ...result, written };
+  if (written.length === 0) throw new Error(failed.map((item) => `${item.nodeId}: ${item.error}`).join("; "));
+  return { total: exports.length, written, failed, hasErrors: failed.length > 0 };
+}
+function errorText(error2) {
+  return error2 instanceof Error ? error2.message : String(error2);
 }
 async function writeBase64File(base642, outputPath) {
   const resolved = resolveOutputPath(outputPath);
@@ -25767,7 +25825,8 @@ function resolveOutputPath(outputPath) {
   const allowBase = process.env.FIGMA_MCP_EXPORT_DIR ? path2.resolve(process.env.FIGMA_MCP_EXPORT_DIR) : path2.resolve(process.cwd());
   const resolved = path2.isAbsolute(outputPath) ? path2.resolve(outputPath) : path2.resolve(allowBase, outputPath);
   const allowAny = process.env.FIGMA_MCP_ALLOW_ANY_PATH === "1";
-  const insideAllowBase = resolved === allowBase || resolved.startsWith(allowBase + path2.sep);
+  const relative = path2.relative(allowBase, resolved);
+  const insideAllowBase = relative !== ".." && !relative.startsWith(`..${path2.sep}`) && !path2.isAbsolute(relative);
   if (!allowAny && !insideAllowBase) {
     throw new Error(
       `Refusing to write outside the allowed export directory ("${allowBase}"). Set FIGMA_MCP_EXPORT_DIR to a parent directory, or set FIGMA_MCP_ALLOW_ANY_PATH=1 to disable the check.`

@@ -75,8 +75,10 @@ export class ScreenRegistryStore {
   }
 }
 
+/** Letters of every alphabet count, so "ürün" and "örün" stay different keys; "İ", "I" and "ı" all match "i". */
 export function normalizeScreenKey(key: string) {
-  return key.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  return key.trim().normalize("NFC").toLowerCase().replace(/i\u0307/g, "i").replace(/ı/g, "i")
+    .replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
 }
 
 export function normalizeNodeId(nodeId: string) {
