@@ -28,6 +28,11 @@ export class AutoBridge {
     return this.current instanceof FigmaBridge ? "owner" : "peer";
   }
 
+  /** Resolves once status() is reliable. */
+  async ready() {
+    if (this.current instanceof BridgeClient) await this.current.ready();
+  }
+
   status() {
     return this.current.status();
   }

@@ -366,14 +366,30 @@ describe("read tools", () => {
     assert.equal(variables[2].values.Value.unresolved, "V:3", "a loop ends");
   });
 
-  it("name the possible causes when a node's page does not load", async () => {
+  it("say that Figma is not connected when a node's page does not load", async () => {
     const original = figma.getNodeByIdAsync;
     figma.getNodeByIdAsync = async () => { throw new Error(LOAD_ERROR); };
     try {
-      await assert.rejects(call("get_node", { nodeId: "9:9" }), /node id does not exist.*very large.*lost its connection/);
+      await assert.rejects(call("get_node", { nodeId: "9:9" }), /node 9:9.*not connected to Figma's servers.*node id may also not exist/);
     } finally {
       figma.getNodeByIdAsync = original;
     }
+  });
+
+  it("report a hidden window, and explain a failed read with it after one attempt", async () => {
+    const original = figma.getNodeByIdAsync;
+    let calls = 0;
+    figma.getNodeByIdAsync = async () => { calls += 1; throw new Error(LOAD_ERROR); };
+    try {
+      await figma.ui.onmessage({ type: "window-visibility", hidden: true });
+      assert.equal(posts.at(-1)?.payload.figmaWindow, "hidden");
+      await assert.rejects(call("get_node", { nodeId: "9:9" }), /covered by other windows, minimized.*to the front/);
+      assert.equal(calls, 1);
+    } finally {
+      figma.getNodeByIdAsync = original;
+      await figma.ui.onmessage({ type: "window-visibility", hidden: false });
+    }
+    assert.equal(posts.at(-1)?.payload.figmaWindow, "visible");
   });
 
   it("send a status when the window (re)connects", async () => {

@@ -1,12 +1,12 @@
 // Page loading and page-by-page search for documentAccess: "dynamic-page".
 //
 // Two Figma behaviours drive this module:
-// - Reading a node on a page that is not loaded makes Figma load that page first
-//   (figma.getNodeByIdAsync, page.loadAsync). Figma gives that load about 10 s and then
-//   throws "Unable to establish connection to Figma after 10 seconds. Please check your
-//   internet connection." The same error comes for a very large page, for a node id that
-//   does not exist, and when Figma really is offline. The load is retried here and, if it
-//   still fails, reported with those three causes.
+// - Loading a page, and looking up a node id Figma does not have in memory, needs Figma's
+//   connection to its servers. Without it Figma waits about 10 s and throws "Unable to
+//   establish connection to Figma after 10 seconds. Please check your internet connection."
+//   The usual reason is not the network: when the Figma window is covered by other windows
+//   or minimized, Figma drops the connection after a few minutes and does not come back
+//   until the window is visible again (then within about 10 s). Loaded pages stay readable.
 // - figma.loadAllPagesAsync() on a large file can take longer than the bridge waits, and
 //   walking figma.root with an await per node is slow. Document-wide searches therefore
 //   load and search one page at a time, stop once the limit is reached, and stop with a
@@ -43,9 +43,10 @@ export type LoadFailure = {
   error: string;
 };
 
+const FIGMA_OFFLINE = "Unable to establish connection to Figma";
 const FIGMA_LOAD_TIMEOUT = /unable to establish connection to figma/i;
 
-/** True for the error Figma throws when loading page data takes longer than its own limit. */
+/** True for the error Figma throws when it has no connection to its servers for about 10 s. */
 export function isFigmaLoadTimeout(error: unknown) {
   return FIGMA_LOAD_TIMEOUT.test(error instanceof Error ? error.message : String(error));
 }
@@ -69,20 +70,44 @@ export function getLastLoadFailure() {
   return lastLoadFailure;
 }
 
-/** Pages that failed since the last page that did load: two or more point at the connection. */
-const failedPages = new Set<string>();
-
 export function recordLoadFailure(failure: Omit<LoadFailure, "at">) {
-  if (failure.pageId) failedPages.add(failure.pageId);
   lastLoadFailure = { at: new Date().toISOString(), ...failure };
 }
+
+// Reported by the plugin window (document.hidden): covered, minimized or behind another tab.
+let windowHidden = false;
+/** When the window was last seen visible; null if never. */
+let visibleAt: number | null = null;
+/** When Figma last said it has no connection while its window was hidden. */
+let disconnectedAt: number | null = null;
+
+export function setWindowHidden(hidden: boolean, at = Date.now()) {
+  if (!hidden || (!windowHidden && visibleAt !== null)) visibleAt = at;
+  windowHidden = hidden;
+  if (!hidden) disconnectedAt = null;
+}
+
+/** A moment of visibility is enough for Figma to reconnect, which takes about 10 s even if the window is hidden again. */
+const RECONNECT_MS = 20000;
+
+function staysDisconnected(now: number) {
+  return windowHidden && (visibleAt === null || now - visibleAt >= RECONNECT_MS);
+}
+
+export function isWindowHidden() {
+  return windowHidden;
+}
+
+/** For this long after a failed load, further page loads in a hidden window fail at once. */
+const DISCONNECTED_MS = 15000;
 
 /** For tests. */
 export function resetPageState() {
   activity = null;
   lastLoadFailure = null;
   loadedPages.clear();
-  failedPages.clear();
+  setWindowHidden(false);
+  visibleAt = null;
 }
 
 export function markPageLoaded(pageId: string) {
@@ -113,6 +138,11 @@ export class FigmaLoadTimeoutError extends Error {
     super(message);
     this.name = "FigmaLoadTimeoutError";
   }
+
+  /** Figma has no connection to its servers (otherwise the load just took too long). */
+  get offline() {
+    return isFigmaLoadTimeout(this.original);
+  }
 }
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -120,10 +150,12 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
 /**
  * Runs fn and retries it while Figma reports its page-load limit. Other errors are thrown
  * at once. After the last attempt the error is a FigmaLoadTimeoutError carrying the
- * attempt count and elapsed time; describe it with loadTimeoutMessage. An attempt can take
+ * attempt count and elapsed time; describe it with loadTimeoutMessage. In a window that
+ * stays hidden Figma does not reconnect, so there is no second attempt. An attempt can take
  * far longer than Figma's nominal 10 s (35 s was seen), so each one is also cut off when the
  * budget ends. That cut alone is not enough: timers can stand still in the plugin while Figma
- * loads (87 s was seen with a 55 s budget), so no attempt is started that would not fit. Figma keeps loading in the background, so a later call may succeed at once.
+ * loads (87 s was seen with a 55 s budget), so no attempt is started that
+ * would not fit.
  */
 export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const attempts = Math.max(1, options.attempts ?? 5);
@@ -144,7 +176,7 @@ export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptio
       const elapsedMs = now() - start;
       // Another attempt will probably take as long as this one: stop if that would pass the budget.
       const next = now() - attemptStart;
-      if (attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
+      if (staysDisconnected(attemptStart) || attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
         throw new FigmaLoadTimeoutError(
           error instanceof Error ? error.message : String(error),
           attempt,
@@ -168,23 +200,19 @@ function withinBudget<T>(work: Promise<T>, ms: number): Promise<T> {
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
 
-/** The error text for a page that Figma could not load in time. */
-export function loadTimeoutMessage(target: { nodeId?: string; pageId?: string; pageName?: string }, attempts: number, elapsedMs: number) {
-  const page = target.pageId ? `page "${target.pageName ?? "?"}" (${target.pageId})` : "the page that holds this node";
-  const what = target.nodeId ? `node ${target.nodeId}: Figma could not load ${page}` : `Figma could not load ${page}`;
-  const seconds = Math.round(elapsedMs / 1000);
-  const tries = attempts === 1 ? "1 attempt" : `${attempts} attempts`;
-  const connection = "Figma Desktop has lost its connection to Figma's servers";
-  const large = "the page is very large (Figma stops each load after about 10 s)";
-  const causes = failedPages.size > 1
-    ? [`${connection} (most likely: ${failedPages.size} different pages failed in a row)`, large]
-    : [large, connection];
-  if (target.nodeId) causes.unshift("the node id does not exist");
-  const list = causes.map((cause, index) => `(${index + 1}) ${cause}`).join(", ");
-  const fix = target.pageId
-    ? `Open the page in Figma to see whether it appears (or call figma_navigate_to_page with pageId ${target.pageId}), then retry.`
-    : "Check the id first. Then open the page in Figma, or call figma_load_page with its pageId, and retry; pass pageId with the request when you know it.";
-  return `Page load timed out for ${what}: no result in ${tries} (${seconds} s). The plugin and the bridge are connected. Possible causes: ${list}. ${fix}`;
+/** The error text for a page or node that Figma could not load. offline: Figma said it has no connection. */
+export function loadTimeoutMessage(target: { nodeId?: string; pageId?: string; pageName?: string }, attempts: number, elapsedMs: number, offline: boolean) {
+  const page = target.pageId ? `page "${target.pageName ?? "?"}" (${target.pageId})` : "the page that holds it";
+  const what = target.nodeId ? `node ${target.nodeId}${target.pageId ? ` on ${page}` : ""}` : page;
+  const tries = attempts === 0 ? "not tried again" : `${attempts === 1 ? "1 attempt" : `${attempts} attempts`}, ${Math.round(elapsedMs / 1000)} s`;
+  if (!offline) {
+    return `Figma did not finish loading ${what} in time (${tries}). The page may be very large; Figma keeps loading in the background, so retry, or open the page in Figma first.${windowHidden ? " The Figma window is hidden, which can stop page loads: bring it to the front." : ""}`;
+  }
+  const cause = windowHidden
+    ? "The Figma window is covered by other windows, minimized or showing another tab; Figma drops its connection then. Bring that window to the front, wait about 10 seconds and retry."
+    : "Its window was hidden until recently or the internet connection is down. Keep the Figma window visible and retry in about 10 seconds.";
+  const limits = target.nodeId ? " The node id may also not exist: Figma cannot check that without the connection." : "";
+  return `Cannot read ${what}: Figma Desktop is not connected to Figma's servers (${tries}). ${cause} Pages that are already loaded can still be read.${limits}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +225,10 @@ export async function ensurePageLoaded(page: LoadablePage, options: RetryOptions
   const now = options.now ?? Date.now;
   if (loadedPages.has(page.id) || typeof page.loadAsync !== "function") {
     return { id: page.id, name: page.name, alreadyLoaded: true, attempts: 0, elapsedMs: 0 };
+  }
+  // Without this, every page of a document search would wait for the same missing connection.
+  if (windowHidden && disconnectedAt !== null && now() - disconnectedAt < DISCONNECTED_MS) {
+    throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, 0, 0, true), 0, 0, FIGMA_OFFLINE);
   }
   const start = now();
   let attempts = 1;
@@ -213,12 +245,13 @@ export async function ensurePageLoaded(page: LoadablePage, options: RetryOptions
   } catch (error) {
     if (error instanceof FigmaLoadTimeoutError) {
       recordLoadFailure({ command: options.command, pageId: page.id, pageName: page.name, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
-      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+      if (staysDisconnected(now()) && error.offline) disconnectedAt = now();
+      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, error.attempts, error.elapsedMs, error.offline), error.attempts, error.elapsedMs, error.original);
     }
     throw error;
   }
   loadedPages.add(page.id);
-  failedPages.clear();
+  disconnectedAt = null;
   return { id: page.id, name: page.name, alreadyLoaded: false, attempts, elapsedMs: now() - start };
 }
 

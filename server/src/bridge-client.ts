@@ -43,6 +43,7 @@ export class BridgeClient {
   private connectReject!: (err: Error) => void;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
+  private connectedAt = 0;
 
   /**
    * @param onOwnerLost Called when the connection to the owner closes. If it resolves
@@ -74,6 +75,13 @@ export class BridgeClient {
       lastPluginStatus: this.lastPluginStatus,
       lastError: this.lastError
     };
+  }
+
+  /** Wait until the owner had time to say whether the plugin is connected; right after joining, status() cannot know. */
+  async ready() {
+    await this.waitForConnection(2000).catch(() => {});
+    const end = this.connectedAt + 300;
+    while (!this.lastPluginStatus && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
   }
 
   async request(command: string, params: Record<string, unknown> = {}, timeoutMs = 30000) {
@@ -149,6 +157,7 @@ export class BridgeClient {
       }
       if (!this.connectedOnce) {
         this.connectedOnce = true;
+        this.connectedAt = Date.now();
         this.connectResolve();
         console.error(`[open-figma-mcp] peer connected to bridge owner ws://${this.host}:${this.port}/ws`);
       } else {

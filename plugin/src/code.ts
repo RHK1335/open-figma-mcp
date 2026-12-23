@@ -26,11 +26,13 @@ import {
   getLastLoadFailure,
   isFigmaLoadTimeout,
   loadTimeoutMessage,
+  isWindowHidden,
   markPageLoaded,
   recordLoadFailure,
   searchPages,
   setActivity,
   visitOutcome,
+  setWindowHidden,
   withLoadRetry,
   type Match,
   type PageSearchReport,
@@ -50,10 +52,14 @@ type BridgeRequest = {
 
 type AnyNode = BaseNode & Record<string, any>;
 
-figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: number; height?: number }) => {
+figma.ui.onmessage = async (message: BridgeRequest | { type: string; width?: number; height?: number; hidden?: boolean }) => {
   if (!message || !("id" in message)) {
     // Sent on every (re)connection: the bridge knows nothing about this file until it gets a status.
     if (message?.type === "ui-ready") postPluginStatus();
+    if (message?.type === "window-visibility") {
+      setWindowHidden(message.hidden === true);
+      postPluginStatus();
+    }
     if (message?.type === "resize-ui") {
       figma.ui.resize(Number(message.width || 280), Number(message.height || 156));
     }
@@ -97,16 +103,19 @@ function ownActivity(command: string) {
   return running.size <= 1 ? getActivity() : { stage: "running", command };
 }
 
-/** Error text for the bridge. Figma's own page-load error only blames the network; list the possible causes. */
+/** Error text for the bridge. Figma's own error only blames the network; say what is really wrong. */
 function describeError(error: unknown, command: string, elapsedMs: number) {
   const text = error instanceof Error ? error.message : String(error);
   if (error instanceof FigmaLoadTimeoutError || !isFigmaLoadTimeout(error)) return text;
   const activity: ReturnType<typeof getActivity> = ownActivity(command);
   const target = { pageId: activity?.pageId, pageName: activity?.pageName, nodeId: activity?.nodeId };
   recordLoadFailure({ command, ...target, attempts: 1, elapsedMs, error: text });
-  return `${loadTimeoutMessage(target, 1, elapsedMs)} (while running ${command})`;
+  return `${loadTimeoutMessage(target, 1, elapsedMs, true)} (while running ${command})`;
 }
 
+// Figma always has the open page loaded.
+markPageLoaded(figma.currentPage.id);
+figma.on("currentpagechange", () => markPageLoaded(figma.currentPage.id));
 figma.on("selectionchange", postPluginStatus);
 figma.on("currentpagechange", postPluginStatus);
 postPluginStatus();
@@ -317,7 +326,9 @@ function postPluginStatus() {
       pageName: figma.currentPage.name,
       selectionCount: figma.currentPage.selection.length,
       activity: getActivity(),
-      lastLoadFailure: getLastLoadFailure()
+      lastLoadFailure: getLastLoadFailure(),
+      // hidden: covered, minimized or behind another tab. Figma then loses its server connection after a while.
+      figmaWindow: isWindowHidden() ? "hidden" : "visible"
     }
   });
 }
@@ -1833,15 +1844,14 @@ async function requireNode(nodeId: string) {
   let node: BaseNode | null;
   setActivity({ stage: "reading node (Figma loads its page if needed)", nodeId: id });
   try {
-    // A node on a page that is not loaded makes Figma load that page, which it gives up
-    // on after ~10 s for very large pages. Retry; the page usually finishes eventually.
+    // An id Figma does not have in memory needs its server connection (see pages.ts).
     node = await withLoadRetry(() => figma.getNodeByIdAsync(id), {
       onRetry: (attempt) => setActivity({ stage: "reading node (page load retry)", nodeId: id, attempt: attempt + 1 })
     });
   } catch (error) {
     if (!(error instanceof FigmaLoadTimeoutError)) throw error;
     recordLoadFailure({ nodeId: id, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
-    throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+    throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs, error.offline), error.attempts, error.elapsedMs, error.original);
   }
   if (!node) throw new Error(`Node not found: ${nodeId}`);
   if (node.type === "PAGE") await ensurePageLoaded(node as any);

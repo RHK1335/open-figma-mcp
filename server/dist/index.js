@@ -25206,6 +25206,7 @@ var BridgeClient = class {
   connectReject;
   reconnectTimer = null;
   disposed = false;
+  connectedAt = 0;
   status() {
     const ownerConnected = this.socket?.readyState === import_websocket.default.OPEN;
     return {
@@ -25219,6 +25220,13 @@ var BridgeClient = class {
       lastPluginStatus: this.lastPluginStatus,
       lastError: this.lastError
     };
+  }
+  /** Wait until the owner had time to say whether the plugin is connected; right after joining, status() cannot know. */
+  async ready() {
+    await this.waitForConnection(2e3).catch(() => {
+    });
+    const end = this.connectedAt + 300;
+    while (!this.lastPluginStatus && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
   }
   async request(command, params = {}, timeoutMs = 3e4) {
     await this.waitForConnection(timeoutMs);
@@ -25285,6 +25293,7 @@ var BridgeClient = class {
       }
       if (!this.connectedOnce) {
         this.connectedOnce = true;
+        this.connectedAt = Date.now();
         this.connectResolve();
         console.error(`[open-figma-mcp] peer connected to bridge owner ws://${this.host}:${this.port}/ws`);
       } else {
@@ -25384,6 +25393,10 @@ var AutoBridge = class _AutoBridge {
   }
   get mode() {
     return this.current instanceof FigmaBridge ? "owner" : "peer";
+  }
+  /** Resolves once status() is reliable. */
+  async ready() {
+    if (this.current instanceof BridgeClient) await this.current.ready();
   }
   status() {
     return this.current.status();
@@ -25599,7 +25612,7 @@ var resultPaging = {
   includeHidden
 };
 var pageHint = {
-  pageId: external_exports.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
+  pageId: external_exports.string().optional().describe("The page that holds the node(s), if known. It is loaded first, so an error names the page.")
 };
 var designSystemType = external_exports.enum(["component", "paintStyle", "textStyle", "effectStyle", "gridStyle", "variable", "font", "page"]);
 var diagramNode = external_exports.object({
@@ -25617,7 +25630,8 @@ var diagramEdge = external_exports.object({
   label: external_exports.string().optional()
 }).passthrough();
 var screenElement = external_exports.record(external_exports.unknown());
-registerTool("figma_status", "Check MCP bridge status and the last known Figma plugin status.", {}, async () => {
+registerTool("figma_status", 'Check MCP bridge status and the last known Figma plugin status. lastPluginStatus.figmaWindow "hidden" means the Figma window is covered or minimized: pages that are not loaded yet may then fail to load until it is visible.', {}, async () => {
+  await bridge.ready();
   return {
     bridge: bridge.status(),
     registryPath: registryStore.filePath,
@@ -25691,7 +25705,7 @@ var bridgeTools = [
   { name: "figma_set_variable_value", command: "set_variable_value", description: "Set a local variable value for a mode.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional(), collectionId: external_exports.string().optional(), collectionName: external_exports.string().optional(), modeId: external_exports.string().optional(), modeName: external_exports.string().optional(), value: external_exports.unknown() } },
   { name: "figma_delete_variable", command: "delete_variable", description: "Delete a local variable.", inputSchema: { variableId: external_exports.string().optional(), variableName: external_exports.string().optional() } },
   { name: "figma_navigate_to_page", command: "navigate_to_page", description: "Set the current Figma page.", inputSchema: pageSelector },
-  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Figma gives each page load about 10 s; very large pages are retried. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 12e4 },
+  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Needs Figma's server connection, which Figma drops while its window is covered or minimized. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 12e4 },
   { name: "figma_add_page", command: "add_page", description: "Add a Figma page.", inputSchema: { name: external_exports.string().optional(), setCurrent: external_exports.boolean().optional() } },
   { name: "figma_delete_page", command: "delete_page", description: "Delete a Figma page.", inputSchema: pageSelector },
   { name: "figma_rename_page", command: "rename_page", description: "Rename a Figma page.", inputSchema: { ...pageSelector, newName: external_exports.string() } },

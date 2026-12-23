@@ -153,7 +153,7 @@ const resultPaging = {
   includeHidden
 };
 const pageHint = {
-  pageId: z.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
+  pageId: z.string().optional().describe("The page that holds the node(s), if known. It is loaded first, so an error names the page.")
 };
 const designSystemType = z.enum(["component", "paintStyle", "textStyle", "effectStyle", "gridStyle", "variable", "font", "page"]);
 const diagramNode = z.object({
@@ -172,7 +172,8 @@ const diagramEdge = z.object({
 }).passthrough();
 const screenElement = z.record(z.unknown());
 
-registerTool("figma_status", "Check MCP bridge status and the last known Figma plugin status.", {}, async () => {
+registerTool("figma_status", "Check MCP bridge status and the last known Figma plugin status. lastPluginStatus.figmaWindow \"hidden\" means the Figma window is covered or minimized: pages that are not loaded yet may then fail to load until it is visible.", {}, async () => {
+  await bridge.ready();
   return {
     bridge: bridge.status(),
     registryPath: registryStore.filePath,
@@ -251,7 +252,7 @@ const bridgeTools: ToolSpec[] = [
   { name: "figma_delete_variable", command: "delete_variable", description: "Delete a local variable.", inputSchema: { variableId: z.string().optional(), variableName: z.string().optional() } },
 
   { name: "figma_navigate_to_page", command: "navigate_to_page", description: "Set the current Figma page.", inputSchema: pageSelector },
-  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Figma gives each page load about 10 s; very large pages are retried. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 120000 },
+  { name: "figma_load_page", command: "load_page", description: "Load a page without switching to it, so later reads on it answer at once. Needs Figma's server connection, which Figma drops while its window is covered or minimized. Reports attempts and elapsedMs.", inputSchema: pageSelector, timeoutMs: 120000 },
   { name: "figma_add_page", command: "add_page", description: "Add a Figma page.", inputSchema: { name: z.string().optional(), setCurrent: z.boolean().optional() } },
   { name: "figma_delete_page", command: "delete_page", description: "Delete a Figma page.", inputSchema: pageSelector },
   { name: "figma_rename_page", command: "rename_page", description: "Rename a Figma page.", inputSchema: { ...pageSelector, newName: z.string() } },

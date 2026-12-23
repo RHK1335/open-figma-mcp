@@ -5,7 +5,7 @@
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/tools-85-blue" alt="85 tools" />
-  <img src="https://img.shields.io/badge/tests-154%20passing-brightgreen" alt="154 tests passing" />
+  <img src="https://img.shields.io/badge/tests-161%20passing-brightgreen" alt="161 tests passing" />
   <a href="https://github.com/Hemil4/open-figma-mcp"><img src="https://img.shields.io/badge/fork%20of-Hemil4%2Fopen--figma--mcp-lightgrey" alt="Fork of Hemil4/open-figma-mcp" /></a>
 </p>
 
@@ -243,7 +243,7 @@ Run `git pull`, or download the ZIP again and replace the folder. Then restart y
 | Tool | Description |
 |------|-------------|
 | `figma_navigate_to_page` / `figma_add_page` / `figma_rename_page` / `figma_delete_page` | Manage pages |
-| `figma_load_page` | Load a page without switching to it (retries Figma's ~10 s page-load limit on very large pages) |
+| `figma_load_page` | Load a page without switching to it (needs Figma's server connection; see [Keep the Figma window visible](#keep-the-figma-window-visible)) |
 | `figma_group_nodes` / `figma_ungroup_nodes` | Group or ungroup |
 | `figma_create_component_set` | Combine components into a set |
 | `figma_swap_component` | Swap an instance's main component |
@@ -314,9 +314,19 @@ The registry is saved to `.open-figma-mcp/screen-registry.json` and keeps workin
 
 The plugin works in one file at a time. If you run it in a second file, that one takes over (answers then name the other file) and the first shows *"Another file took over"*; click **Reconnect** there to switch back.
 
+### Keep the Figma window visible
+
+The plugin uses `documentAccess: "dynamic-page"`: Figma loads a page the first time something on it is read, and needs its server connection for that. When the Figma window is completely covered by other windows, minimized or showing another tab, Figma drops this connection after a few minutes and reconnects only once the window is visible again (about 10 s).
+
+- Pages that were already loaded can still be read.
+- Anything else fails with *"Figma Desktop is not connected to Figma's servers"*. Bring the window to the front, wait about 10 seconds and retry. The error also comes for a node id that does not exist, because Figma cannot check it while offline.
+- `figma_status` shows the window state (`lastPluginStatus.figmaWindow`), the last failure (`lastPluginStatus.lastLoadFailure`) and the last bridge error (`lastError`).
+
+Only a completely covered window counts as hidden, so leaving a part of it uncovered, or keeping it on a second screen, should avoid the problem.
+
 ### Large files
 
-The plugin uses `documentAccess: "dynamic-page"`, so Figma loads a page the first time something on it is read. Figma gives that load about 10 s; on a very large page it fails with *"Unable to establish connection to Figma after 10 seconds. Please check your internet connection."* even though the connection is fine. The plugin retries such loads, reports progress to the bridge every 5 s (the wait restarts with each report), and when a page still cannot be loaded says which page or node it was, lists the possible causes (wrong id, very large page, lost connection) and what to do (open the page, or `figma_load_page` / `pageId`). `figma_status` shows the last failure (`lastPluginStatus.lastLoadFailure`) and the last bridge error (`lastError`).
+Document-wide searches load and search one page at a time and return a partial result with `skippedPages` when their time budget is spent. While a slow page loads, the plugin reports progress to the bridge every 5 s, and the wait restarts with each report.
 
 ## Security
 
@@ -333,7 +343,7 @@ Only needed if you change the source code.
 ```bash
 npm install        # dev tools: TypeScript, esbuild, tsx
 npm run build      # server + plugin
-npm test           # 154 tests, Node's built-in runner
+npm test           # 161 tests, Node's built-in runner
 npm run typecheck  # server types
 npm run dev        # run the server from source
 ```

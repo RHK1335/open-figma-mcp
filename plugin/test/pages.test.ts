@@ -9,9 +9,10 @@ import {
   getLastLoadFailure,
   isFigmaLoadTimeout,
   loadTimeoutMessage,
-  recordLoadFailure,
+  markPageLoaded,
   resetPageState,
   searchPages,
+  setWindowHidden,
   withLoadRetry,
   type LoadablePage
 } from "../src/pages";
@@ -126,28 +127,104 @@ describe("withLoadRetry, hanging load", () => {
 });
 
 describe("loadTimeoutMessage", () => {
-  it("names the page, the possible causes and what to do", () => {
-    const text = loadTimeoutMessage({ pageId: "2:4", pageName: "Products ✅" }, 5, 51000);
-    assert.match(text, /Products ✅/);
-    assert.match(text, /2:4/);
-    assert.match(text, /5 attempts \(51 s\)/);
-    assert.match(text, /very large.*lost its connection/);
-    assert.doesNotMatch(text, /node id/);
-    assert.doesNotMatch(text, /internet/i);
+  beforeEach(resetPageState);
+
+  it("blames the hidden window when Figma has no connection, and says how to fix it", () => {
+    setWindowHidden(true);
+    const text = loadTimeoutMessage({ pageId: "2:4", pageName: "Products ✅" }, 1, 11000, true);
+    assert.match(text, /page "Products ✅" \(2:4\).*not connected to Figma's servers \(1 attempt, 11 s\)/);
+    assert.match(text, /covered by other windows, minimized.*to the front.*retry/);
+    assert.doesNotMatch(text, /very large|node id/);
   });
 
-  it("names the node when the page is unknown", () => {
-    const text = loadTimeoutMessage({ nodeId: "1282:10358" }, 2, 20000);
-    assert.match(text, /node 1282:10358/);
-    assert.match(text, /figma_load_page/);
-    assert.match(text, /\(1\) the node id does not exist/);
+  it("does not blame the window when it is visible", () => {
+    const text = loadTimeoutMessage({ nodeId: "1282:10358" }, 4, 50000, true);
+    assert.match(text, /node 1282:10358.*not connected.*4 attempts, 50 s.*internet connection is down/);
+    assert.match(text, /node id may also not exist/);
+    assert.doesNotMatch(text, /very large|covered/);
   });
 
-  it("puts the connection first once different pages fail in a row", () => {
-    recordLoadFailure({ pageId: "2:4", attempts: 1, elapsedMs: 1, error: "" });
-    assert.match(loadTimeoutMessage({ pageId: "2:4" }, 1, 1), /\(1\) the page is very large/);
-    recordLoadFailure({ pageId: "2:6", attempts: 1, elapsedMs: 1, error: "" });
-    assert.match(loadTimeoutMessage({ pageId: "2:6" }, 1, 1), /\(1\) Figma Desktop has lost its connection.*2 different pages/);
+  it("calls a page large only when Figma was connected and just too slow", () => {
+    const text = loadTimeoutMessage({ pageId: "2:4", pageName: "Big" }, 1, 55000, false);
+    assert.match(text, /did not finish loading page "Big".*may be very large/);
+    assert.doesNotMatch(text, /not connected|hidden/);
+    setWindowHidden(true);
+    assert.match(loadTimeoutMessage({ pageId: "2:4" }, 1, 55000, false), /window is hidden/);
+  });
+});
+
+describe("a hidden Figma window", () => {
+  beforeEach(resetPageState);
+  const offline = async () => { throw new Error(FIGMA_ERROR); };
+
+  it("gets one attempt, because Figma does not reconnect there", async () => {
+    let calls = 0;
+    const load = async () => { calls += 1; throw new Error(FIGMA_ERROR); };
+    setWindowHidden(true);
+    await assert.rejects(withLoadRetry(load, { delayMs: 0 }), (error: any) => error.attempts === 1 && error.offline);
+    setWindowHidden(false);
+    await assert.rejects(withLoadRetry(load, { delayMs: 0, attempts: 3 }), FigmaLoadTimeoutError);
+    assert.equal(calls, 4);
+  });
+
+  it("retries when the window becomes visible during the attempt", async () => {
+    setWindowHidden(true);
+    let calls = 0;
+    const result = await withLoadRetry(async () => {
+      calls += 1;
+      if (calls === 1) { setWindowHidden(false); throw new Error(FIGMA_ERROR); }
+      return "loaded";
+    }, { delayMs: 0 });
+    assert.equal(result, "loaded");
+  });
+
+  it("retries after a short moment of visibility, but not long after it", async () => {
+    const attempts = async (hiddenForMs: number) => {
+      resetPageState();
+      const time = clock();
+      setWindowHidden(false, 0);
+      setWindowHidden(true, 0);
+      time.advance(hiddenForMs);
+      let calls = 0;
+      await withLoadRetry(async () => {
+        calls += 1;
+        time.advance(10000);
+        if (calls === 1) throw new Error(FIGMA_ERROR);
+      }, { now: time.now, sleep: time.sleep }).catch(() => {});
+      return calls;
+    };
+    assert.equal(await attempts(1000), 2);
+    assert.equal(await attempts(20000), 1);
+  });
+
+  it("does not make every page of a search wait for the missing connection", async () => {
+    setWindowHidden(true);
+    let loads = 0;
+    const away = (id: string) => page(id, id, [], async () => { loads += 1; return offline(); });
+    const open = page("0:3", "Open", [tree("TEXT", "3:1", "a")], async () => { throw new Error("already loaded"); });
+    markPageLoaded("0:3");
+    const report = await searchPages([away("0:1"), away("0:2"), open, away("0:4")], () => false);
+    assert.equal(loads, 1);
+    assert.deepEqual([report.searchedPages.map((item) => item.id), report.skippedPages.map((item) => item.id), report.truncated, report.reason], [["0:3"], ["0:1", "0:2", "0:4"], true, "pageLoad"]);
+    assert.match(report.skippedPages[1].reason, /covered by other windows/);
+  });
+
+  it("tries again after a while, and at once when the window is visible", async () => {
+    setWindowHidden(true);
+    let time = 0;
+    let loads = 0;
+    const target = page("0:1", "One", [], async () => { loads += 1; return offline(); });
+    const load = () => assert.rejects(ensurePageLoaded(target, { now: () => time }), FigmaLoadTimeoutError);
+    await load();
+    await load();
+    assert.equal(loads, 1);
+    time += 15000;
+    await load();
+    assert.equal(loads, 2);
+    setWindowHidden(false);
+    target.loadAsync = async () => { loads += 1; };
+    await ensurePageLoaded(target, { now: () => time });
+    assert.equal(loads, 3);
   });
 });
 
@@ -167,7 +244,7 @@ describe("ensurePageLoaded", () => {
     const products = page("2:4", "Products", [], async () => { time.advance(10000); throw new Error(FIGMA_ERROR); });
     await assert.rejects(
       ensurePageLoaded(products, { now: time.now, sleep: time.sleep, attempts: 2, command: "load_page" }),
-      /Page load timed out .*"Products" \(2:4\).*2 attempts/
+      /Cannot read page "Products" \(2:4\).*2 attempts/
     );
     const failure = getLastLoadFailure();
     assert.equal(failure?.pageId, "2:4");

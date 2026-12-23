@@ -258,6 +258,7 @@
           }
           setConnected(true);
           parent.postMessage({ pluginMessage: { type: "ui-ready" } }, "*");
+          reportVisibility();
           fetch(healthEndpoint).catch(() => {});
         };
 
@@ -296,6 +297,12 @@
           socket.send(JSON.stringify(message));
         }
       };
+
+      // Figma drops its server connection while its window is hidden; the plugin explains errors with this.
+      function reportVisibility() {
+        parent.postMessage({ pluginMessage: { type: "window-visibility", hidden: document.hidden } }, "*");
+      }
+      document.addEventListener("visibilitychange", reportVisibility);
 
       connectButton.onclick = connect;
       minimizeButton.onclick = () => setCollapsed(true);

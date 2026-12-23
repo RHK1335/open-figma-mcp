@@ -918,6 +918,7 @@
   }
 
   // plugin/src/pages.ts
+  var FIGMA_OFFLINE = "Unable to establish connection to Figma";
   var FIGMA_LOAD_TIMEOUT = /unable to establish connection to figma/i;
   function isFigmaLoadTimeout(error) {
     return FIGMA_LOAD_TIMEOUT.test(error instanceof Error ? error.message : String(error));
@@ -934,11 +935,25 @@
   function getLastLoadFailure() {
     return lastLoadFailure;
   }
-  var failedPages = /* @__PURE__ */ new Set();
   function recordLoadFailure(failure) {
-    if (failure.pageId) failedPages.add(failure.pageId);
     lastLoadFailure = __spreadValues({ at: (/* @__PURE__ */ new Date()).toISOString() }, failure);
   }
+  var windowHidden = false;
+  var visibleAt = null;
+  var disconnectedAt = null;
+  function setWindowHidden(hidden, at = Date.now()) {
+    if (!hidden || !windowHidden && visibleAt !== null) visibleAt = at;
+    windowHidden = hidden;
+    if (!hidden) disconnectedAt = null;
+  }
+  var RECONNECT_MS = 2e4;
+  function staysDisconnected(now) {
+    return windowHidden && (visibleAt === null || now - visibleAt >= RECONNECT_MS);
+  }
+  function isWindowHidden() {
+    return windowHidden;
+  }
+  var DISCONNECTED_MS = 15e3;
   function markPageLoaded(pageId) {
     loadedPages.add(pageId);
   }
@@ -949,6 +964,10 @@
       this.elapsedMs = elapsedMs;
       this.original = original;
       this.name = "FigmaLoadTimeoutError";
+    }
+    /** Figma has no connection to its servers (otherwise the load just took too long). */
+    get offline() {
+      return isFigmaLoadTimeout(this.original);
     }
   };
   var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -971,7 +990,7 @@
         if (!isFigmaLoadTimeout(error)) throw error;
         const elapsedMs = now() - start;
         const next = now() - attemptStart;
-        if (attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
+        if (staysDisconnected(attemptStart) || attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
           throw new FigmaLoadTimeoutError(
             error instanceof Error ? error.message : String(error),
             attempt,
@@ -993,25 +1012,26 @@
     });
     return Promise.race([work, expired]).finally(() => clearTimeout(timer));
   }
-  function loadTimeoutMessage(target, attempts, elapsedMs) {
+  function loadTimeoutMessage(target, attempts, elapsedMs, offline) {
     var _a;
-    const page = target.pageId ? `page "${(_a = target.pageName) != null ? _a : "?"}" (${target.pageId})` : "the page that holds this node";
-    const what = target.nodeId ? `node ${target.nodeId}: Figma could not load ${page}` : `Figma could not load ${page}`;
-    const seconds = Math.round(elapsedMs / 1e3);
-    const tries = attempts === 1 ? "1 attempt" : `${attempts} attempts`;
-    const connection = "Figma Desktop has lost its connection to Figma's servers";
-    const large = "the page is very large (Figma stops each load after about 10 s)";
-    const causes = failedPages.size > 1 ? [`${connection} (most likely: ${failedPages.size} different pages failed in a row)`, large] : [large, connection];
-    if (target.nodeId) causes.unshift("the node id does not exist");
-    const list = causes.map((cause, index) => `(${index + 1}) ${cause}`).join(", ");
-    const fix = target.pageId ? `Open the page in Figma to see whether it appears (or call figma_navigate_to_page with pageId ${target.pageId}), then retry.` : "Check the id first. Then open the page in Figma, or call figma_load_page with its pageId, and retry; pass pageId with the request when you know it.";
-    return `Page load timed out for ${what}: no result in ${tries} (${seconds} s). The plugin and the bridge are connected. Possible causes: ${list}. ${fix}`;
+    const page = target.pageId ? `page "${(_a = target.pageName) != null ? _a : "?"}" (${target.pageId})` : "the page that holds it";
+    const what = target.nodeId ? `node ${target.nodeId}${target.pageId ? ` on ${page}` : ""}` : page;
+    const tries = attempts === 0 ? "not tried again" : `${attempts === 1 ? "1 attempt" : `${attempts} attempts`}, ${Math.round(elapsedMs / 1e3)} s`;
+    if (!offline) {
+      return `Figma did not finish loading ${what} in time (${tries}). The page may be very large; Figma keeps loading in the background, so retry, or open the page in Figma first.${windowHidden ? " The Figma window is hidden, which can stop page loads: bring it to the front." : ""}`;
+    }
+    const cause = windowHidden ? "The Figma window is covered by other windows, minimized or showing another tab; Figma drops its connection then. Bring that window to the front, wait about 10 seconds and retry." : "Its window was hidden until recently or the internet connection is down. Keep the Figma window visible and retry in about 10 seconds.";
+    const limits = target.nodeId ? " The node id may also not exist: Figma cannot check that without the connection." : "";
+    return `Cannot read ${what}: Figma Desktop is not connected to Figma's servers (${tries}). ${cause} Pages that are already loaded can still be read.${limits}`;
   }
   async function ensurePageLoaded(page, options = {}) {
     var _a;
     const now = (_a = options.now) != null ? _a : Date.now;
     if (loadedPages.has(page.id) || typeof page.loadAsync !== "function") {
       return { id: page.id, name: page.name, alreadyLoaded: true, attempts: 0, elapsedMs: 0 };
+    }
+    if (windowHidden && disconnectedAt !== null && now() - disconnectedAt < DISCONNECTED_MS) {
+      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, 0, 0, true), 0, 0, FIGMA_OFFLINE);
     }
     const start = now();
     let attempts = 1;
@@ -1028,12 +1048,13 @@
     } catch (error) {
       if (error instanceof FigmaLoadTimeoutError) {
         recordLoadFailure({ command: options.command, pageId: page.id, pageName: page.name, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
-        throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+        if (staysDisconnected(now()) && error.offline) disconnectedAt = now();
+        throw new FigmaLoadTimeoutError(loadTimeoutMessage({ pageId: page.id, pageName: page.name }, error.attempts, error.elapsedMs, error.offline), error.attempts, error.elapsedMs, error.original);
       }
       throw error;
     }
     loadedPages.add(page.id);
-    failedPages.clear();
+    disconnectedAt = null;
     return { id: page.id, name: page.name, alreadyLoaded: false, attempts, elapsedMs: now() - start };
   }
   function foldText(text) {
@@ -1120,6 +1141,10 @@
   figma.ui.onmessage = async (message) => {
     if (!message || !("id" in message)) {
       if ((message == null ? void 0 : message.type) === "ui-ready") postPluginStatus();
+      if ((message == null ? void 0 : message.type) === "window-visibility") {
+        setWindowHidden(message.hidden === true);
+        postPluginStatus();
+      }
       if ((message == null ? void 0 : message.type) === "resize-ui") {
         figma.ui.resize(Number(message.width || 280), Number(message.height || 156));
       }
@@ -1158,8 +1183,10 @@
     const activity2 = ownActivity(command);
     const target = { pageId: activity2 == null ? void 0 : activity2.pageId, pageName: activity2 == null ? void 0 : activity2.pageName, nodeId: activity2 == null ? void 0 : activity2.nodeId };
     recordLoadFailure(__spreadProps(__spreadValues({ command }, target), { attempts: 1, elapsedMs, error: text }));
-    return `${loadTimeoutMessage(target, 1, elapsedMs)} (while running ${command})`;
+    return `${loadTimeoutMessage(target, 1, elapsedMs, true)} (while running ${command})`;
   }
+  markPageLoaded(figma.currentPage.id);
+  figma.on("currentpagechange", () => markPageLoaded(figma.currentPage.id));
   figma.on("selectionchange", postPluginStatus);
   figma.on("currentpagechange", postPluginStatus);
   postPluginStatus();
@@ -1357,7 +1384,9 @@
         pageName: figma.currentPage.name,
         selectionCount: figma.currentPage.selection.length,
         activity: getActivity(),
-        lastLoadFailure: getLastLoadFailure()
+        lastLoadFailure: getLastLoadFailure(),
+        // hidden: covered, minimized or behind another tab. Figma then loses its server connection after a while.
+        figmaWindow: isWindowHidden() ? "hidden" : "visible"
       }
     });
   }
@@ -2725,7 +2754,7 @@
     } catch (error) {
       if (!(error instanceof FigmaLoadTimeoutError)) throw error;
       recordLoadFailure({ nodeId: id, attempts: error.attempts, elapsedMs: error.elapsedMs, error: error.original });
-      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs), error.attempts, error.elapsedMs, error.original);
+      throw new FigmaLoadTimeoutError(loadTimeoutMessage({ nodeId: id }, error.attempts, error.elapsedMs, error.offline), error.attempts, error.elapsedMs, error.original);
     }
     if (!node) throw new Error(`Node not found: ${nodeId}`);
     if (node.type === "PAGE") await ensurePageLoaded(node);

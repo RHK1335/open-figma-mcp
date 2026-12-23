@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import { after, describe, it } from "node:test";
+import WebSocket from "ws";
 import { AutoBridge } from "../src/auto-bridge";
 
 const open: AutoBridge[] = [];
@@ -41,6 +42,21 @@ describe("bridge handover", () => {
     assert.equal(owner.mode, "owner");
     assert.equal(peer.mode, "peer");
     await waitFor(() => peer.status().ownerConnected);
+  });
+
+  it("a peer knows about the plugin before its first status", async () => {
+    const port = await freePort();
+    await start(port);
+    const plugin = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((resolve) => plugin.once("open", resolve));
+    plugin.send(JSON.stringify({ type: "register", role: "plugin" }));
+    plugin.send(JSON.stringify({ type: "plugin_status", payload: { fileName: "Admin" } }));
+    await waitFor(() => open.at(-1)!.status().lastPluginStatus !== null);
+    const peer = await start(port);
+    assert.equal(peer.status().pluginConnected, false, "not known yet right after joining");
+    await peer.ready();
+    assert.deepEqual([peer.status().pluginConnected, (peer.status().lastPluginStatus as any).fileName], [true, "Admin"]);
+    plugin.close();
   });
 
   it("a peer takes over when the owner goes away", async () => {
