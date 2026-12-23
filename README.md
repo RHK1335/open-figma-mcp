@@ -5,7 +5,7 @@
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/tools-85-blue" alt="85 tools" />
-  <img src="https://img.shields.io/badge/tests-109%20passing-brightgreen" alt="109 tests passing" />
+  <img src="https://img.shields.io/badge/tests-154%20passing-brightgreen" alt="154 tests passing" />
   <a href="https://github.com/Hemil4/open-figma-mcp"><img src="https://img.shields.io/badge/fork%20of-Hemil4%2Fopen--figma--mcp-lightgrey" alt="Fork of Hemil4/open-figma-mcp" /></a>
 </p>
 
@@ -169,7 +169,7 @@ Run `git pull`, or download the ZIP again and replace the folder. Then restart y
 | `figma_get_nodes_info` | Multiple nodes by ID |
 | `figma_get_design_context` | Depth-limited tree for selection, page, node(s) or screen |
 | `figma_search_nodes` | Find nodes by name/type (page, whole document or subtree). A document search goes page by page, stops at `limit`, and after `timeBudgetMs` (default 40 s) returns a partial result with `truncated`, `searchedPages` and `skippedPages` |
-| `figma_scan_text_nodes` | All text nodes under a scope. `detail: "minimal"` returns only id and text, `unique: true` each text once |
+| `figma_scan_text_nodes` | All text nodes under a scope. `detail: "minimal"` returns only id and text, and says what it leaves out |
 | `figma_scan_nodes_by_types` | All nodes of given types under a scope |
 | `figma_get_viewport` | Viewport center and zoom |
 
@@ -182,7 +182,7 @@ Run `git pull`, or download the ZIP again and replace the folder. Then restart y
 | `figma_get_local_components` | Components and sets with variants, across all pages |
 | `figma_get_annotations` | Figma annotations (Dev Mode notes) and plugin-data annotations |
 | `figma_get_fonts` | Fonts used, optionally available fonts |
-| `figma_get_reactions` | Prototype reactions on a node |
+| `figma_get_reactions` | Prototype reactions on a node, and which nodes inside it have their own |
 | `figma_get_libraries` | Components, styles, variables, fonts, pages, file metadata |
 | `figma_search_design_system` | Search components, styles, variables, fonts, pages |
 
@@ -302,17 +302,21 @@ The registry is saved to `.open-figma-mcp/screen-registry.json` and keeps workin
 ### Search results
 
 - `truncated: true` means the result is incomplete; `reason` says why. After `reason: "limit"`, pass `nextOffset` as `offset` to continue.
-- `hidden: true` marks layers that are not visible, also when only a parent is hidden. `includeHidden: false` leaves them out.
+- `hidden: true` marks layers that are not visible, also when only a parent is hidden. `includeHidden: false` leaves them out and `hiddenSkipped` says how many.
+- Without `nodeId`, `pageIds` or `scope` only the open page is searched; `searched` names it.
+- `omitted` appears when a short form (`detail: "minimal"`) leaves fields out, `childCount` when `depth` cuts children off.
+- `textCase` appears when the canvas shows a text differently from how it was typed (`characters`).
+- Next to its result, every answer from Figma names the file and the open page it came from.
 - Names match in any letter case; `İ`, `I`, `ı` and `i` count as the same letter.
 - Calls that read several nodes return `{ nodeId, error }` for one that cannot be read, next to the others.
 
 ### Several open files
 
-The plugin works in one file at a time. If you run it in a second file, that one takes over and the first shows *"Another file took over"*; click **Reconnect** there to switch back.
+The plugin works in one file at a time. If you run it in a second file, that one takes over (answers then name the other file) and the first shows *"Another file took over"*; click **Reconnect** there to switch back.
 
 ### Large files
 
-The plugin uses `documentAccess: "dynamic-page"`, so Figma loads a page the first time something on it is read. Figma gives that load about 10 s; on a very large page it fails with *"Unable to establish connection to Figma after 10 seconds. Please check your internet connection."* even though the connection is fine. The plugin retries such loads, reports progress to the bridge every 5 s (the wait restarts with each report), and when a page still cannot be loaded says which page or node it was, that it is not a network problem, and what to do (open the page, or `figma_load_page` / `pageId`). `figma_status` shows the last failure (`lastPluginStatus.lastLoadFailure`) and the last bridge error (`lastError`).
+The plugin uses `documentAccess: "dynamic-page"`, so Figma loads a page the first time something on it is read. Figma gives that load about 10 s; on a very large page it fails with *"Unable to establish connection to Figma after 10 seconds. Please check your internet connection."* even though the connection is fine. The plugin retries such loads, reports progress to the bridge every 5 s (the wait restarts with each report), and when a page still cannot be loaded says which page or node it was, lists the possible causes (wrong id, very large page, lost connection) and what to do (open the page, or `figma_load_page` / `pageId`). `figma_status` shows the last failure (`lastPluginStatus.lastLoadFailure`) and the last bridge error (`lastError`).
 
 ## Security
 
@@ -329,7 +333,7 @@ Only needed if you change the source code.
 ```bash
 npm install        # dev tools: TypeScript, esbuild, tsx
 npm run build      # server + plugin
-npm test           # 109 tests, Node's built-in runner
+npm test           # 154 tests, Node's built-in runner
 npm run typecheck  # server types
 npm run dev        # run the server from source
 ```

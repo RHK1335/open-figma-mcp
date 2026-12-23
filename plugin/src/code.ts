@@ -39,6 +39,9 @@ import {
 
 figma.showUI(__html__, { width: 280, height: 156 });
 
+// On (the default in Dev Mode), Figma leaves hidden instance layers out of every read without a word.
+figma.skipInvisibleInstanceChildren = false;
+
 type BridgeRequest = {
   id: string;
   command: string;
@@ -386,9 +389,11 @@ async function getDesignContext(params: Record<string, unknown>) {
   const depth = clamp(Number(params.depth ?? 2), 0, 6);
   const ctx = createContext(parseDetail(params.detail));
   const nodeIds = getNodeIds(params);
-  // nodeIds: one tree per id (an array), like figma_get_nodes_info. nodeId alone: the tree itself.
+  // nodeIds, or several selected nodes: one tree per node (an array), like figma_get_nodes_info.
   if (Array.isArray(params.nodeIds)) return readEach(nodeIds, async (id) => serializeTree(await requireNode(id), depth, ctx));
-  const root = nodeIds.length > 0 ? await requireNode(nodeIds[0]) : figma.currentPage.selection[0] || figma.currentPage;
+  const { selection } = figma.currentPage;
+  if (nodeIds.length === 0 && selection.length > 1) return Promise.all(selection.map((node) => serializeTree(node, depth, ctx)));
+  const root = nodeIds.length > 0 ? await requireNode(nodeIds[0]) : selection[0] || figma.currentPage;
   return serializeTree(root, depth, ctx);
 }
 
@@ -407,10 +412,8 @@ type Collect = {
   match: Match;
   limit: number;
   toEntry: (node: AnyNode) => Promise<Record<string, unknown>> | Record<string, unknown>;
-  /** Leave out page, parentId and absoluteBounds. */
-  minimal?: boolean;
-  /** Return one entry per distinct key, with a count. */
-  uniqueBy?: (node: AnyNode) => string;
+  /** Leave out page, parentId and absoluteBounds; the text says so in the result. */
+  omitted?: string;
 };
 
 /**
@@ -425,34 +428,30 @@ async function collectMatches(params: Record<string, unknown>, command: string, 
   const results: Record<string, unknown>[] = [];
   const pages: Record<string, string> = {};
   const seen = new Set<string>();
-  const unique = new Map<string, Record<string, unknown> | null>();
   const hiddenCache = new Map<string, boolean>();
   let skipped = 0;
+  let hiddenSkipped = 0;
 
   const report = await runSearch(params, command, async (root) => {
     const page = pageOf(root);
-    for (const node of findUnder(root, options.match, params) as AnyNode[]) {
+    for (const node of findMatches(root as any, options.match) as AnyNode[]) {
       if (manyRoots) {
         // One root can contain another.
         if (seen.has(node.id)) continue;
         seen.add(node.id);
       }
-      if (params.includeHidden === false && isHidden(node, hiddenCache)) continue;
-      const key = options.uniqueBy?.(node);
-      if (key !== undefined && unique.has(key)) {
-        const first = unique.get(key);
-        if (first) first.count = Number(first.count) + 1;
+      if (params.includeHidden === false && isHidden(node, hiddenCache)) {
+        hiddenSkipped += 1;
         continue;
       }
       if (skipped < offset) {
         skipped += 1;
-        if (key !== undefined) unique.set(key, null);
         continue;
       }
       if (results.length >= limit) return { done: true, more: true };
       const entry = await options.toEntry(node);
       if (isHidden(node, hiddenCache)) entry.hidden = true;
-      if (!options.minimal) {
+      if (!options.omitted) {
         if (page) {
           entry.page = page.id;
           pages[page.id] = page.name;
@@ -462,10 +461,6 @@ async function collectMatches(params: Record<string, unknown>, command: string, 
         if (absoluteBounds) entry.absoluteBounds = absoluteBounds;
       }
       if (manyRoots) entry.rootId = root.id;
-      if (key !== undefined) {
-        entry.count = 1;
-        unique.set(key, entry);
-      }
       results.push(entry);
     }
     return { done: results.length >= limit, more: false };
@@ -475,7 +470,8 @@ async function collectMatches(params: Record<string, unknown>, command: string, 
     count: results.length,
     ...report,
     ...(report.reason === "limit" ? { nextOffset: offset + results.length } : {}),
-    ...(options.minimal ? {} : { pages }),
+    ...(hiddenSkipped > 0 ? { hiddenSkipped } : {}),
+    ...(options.omitted ? { omitted: options.omitted } : { pages }),
     results
   };
 }
@@ -498,9 +494,15 @@ async function scanTextNodes(params: Record<string, unknown>) {
   return collectMatches(params, "scan_text_nodes", {
     match: { types: new Set(["TEXT"]) },
     limit: clamp(Number(params.limit ?? 500), 1, 2000),
-    minimal,
-    uniqueBy: params.unique === true ? (node) => String(node.characters) : undefined,
-    toEntry: (node) => (minimal ? { id: node.id, characters: node.characters } : describeText(node as unknown as TextNode))
+    omitted: minimal ? "detail is minimal: font, size, color, position, page and parent are left out" : undefined,
+    toEntry: async (node) => {
+      const entry: Record<string, unknown> = minimal ? { id: node.id, characters: node.characters } : await describeText(node as unknown as TextNode);
+      // characters is what was typed; with a text case set, the canvas shows something else.
+      const textCase = safe(() => node.textCase);
+      if (isMixed(textCase)) entry.textCase = "mixed";
+      else if (textCase && textCase !== "ORIGINAL") entry.textCase = textCase;
+      return entry;
+    }
   });
 
   async function describeText(text: TextNode) {
@@ -535,11 +537,15 @@ async function scanNodesByTypes(params: Record<string, unknown>) {
 }
 
 async function getReactions(params: Record<string, unknown>) {
-  const node = await requireNode(String(params.nodeId));
+  const node = await requireNode(String(params.nodeId)) as AnyNode;
+  const reactionsOf = (item: AnyNode): readonly unknown[] => safe(() => item.reactions) || [];
+  // Prototype links usually sit on a button inside the frame, not on the frame that was asked about.
+  const inside: AnyNode[] = typeof node.findAll === "function" ? node.findAll((item: AnyNode) => reactionsOf(item).length > 0) : [];
   return {
     nodeId: node.id,
     nodeName: node.name,
-    reactions: "reactions" in node ? (node as AnyNode).reactions || [] : []
+    reactions: reactionsOf(node),
+    ...(inside.length > 0 ? { nodesInsideWithReactions: inside.map((item) => ({ nodeId: item.id, nodeName: item.name })) } : {})
   };
 }
 
@@ -554,8 +560,14 @@ function getViewport() {
 
 async function getFonts(params: Record<string, unknown>) {
   const used = new Map<string, FontName>();
+  const hiddenCache = new Map<string, boolean>();
+  let hiddenSkipped = 0;
   const report = await runSearch(params, "get_fonts", (root) => {
-    for (const node of findUnder(root, { types: new Set(["TEXT"]) }, params)) {
+    for (const node of findMatches(root as any, { types: new Set(["TEXT"]) })) {
+      if (params.includeHidden === false && isHidden(node, hiddenCache)) {
+        hiddenSkipped += 1;
+        continue;
+      }
       for (const fontName of fontsOf(node as unknown as TextNode)) used.set(`${fontName.family}::${fontName.style}`, fontName);
     }
     return false;
@@ -567,7 +579,7 @@ async function getFonts(params: Record<string, unknown>) {
     available = await listFonts.call(figma);
   }
 
-  return { used: Array.from(used.values()), available, ...report };
+  return { used: Array.from(used.values()), available, ...report, ...(hiddenSkipped > 0 ? { hiddenSkipped } : {}) };
 }
 
 /** Every font of a text node, also when parts of it use different fonts. */
@@ -690,10 +702,11 @@ async function getAnnotations(params: Record<string, unknown>) {
 
   const report = await runSearch(params, "get_annotations", async (root) => {
     const anyRoot = root as AnyNode;
-    const nodes: AnyNode[] = skippingHidden(root, params, () => (typeof anyRoot.findAll === "function" ? anyRoot.findAll(isAnnotated) : [])) || [];
+    const nodes: AnyNode[] = typeof anyRoot.findAll === "function" ? [...anyRoot.findAll(isAnnotated)] : [];
     if (root.type !== "PAGE" && isAnnotated(anyRoot)) nodes.unshift(anyRoot);
     for (const node of nodes) {
       const entry: Record<string, unknown> = { nodeId: node.id, nodeName: node.name };
+      if (isHidden(node)) entry.hidden = true;
       const own = notes(node);
       if (own.some((note) => note.categoryId) && !categories) categories = await annotationCategories();
       entry.annotations = own.map((note) => ({ ...note, category: note.categoryId ? categories?.get(note.categoryId) : undefined }));
@@ -730,6 +743,7 @@ async function getLibraries(params: Record<string, unknown>) {
     metadata: getMetadata(),
     pages: getPages(),
     components: components.components,
+    componentsTruncated: components.truncated,
     componentsSkippedPages: components.skippedPages,
     styles,
     variables,
@@ -782,7 +796,12 @@ async function searchDesignSystem(params: Record<string, unknown>) {
     add("gridStyle", styles.gridStyles);
   }
   if (wants("variable")) add("variable", (await getVariableDefs()).variables);
-  if (wants("font")) add("font", (await getFonts({})).used.map(({ family, style }) => ({ name: `${family} ${style}`.trim(), family, style })));
+  // Text can use fonts that no page but the open one shows here, so say which page was read.
+  let fontsFrom: unknown;
+  if (wants("font")) {
+    fontsFrom = { scope: "page", id: figma.currentPage.id, name: figma.currentPage.name };
+    add("font", (await getFonts({})).used.map(({ family, style }) => ({ name: `${family} ${style}`.trim(), family, style })));
+  }
   add("page", getPages());
 
   const matched = Object.values(matches).reduce((sum, count) => sum + count, 0);
@@ -793,11 +812,13 @@ async function searchDesignSystem(params: Record<string, unknown>) {
     truncated: matched > total || skippedPages !== undefined,
     matches,
     skippedPages,
+    fontsFrom,
     results
   };
 }
 
 async function createFrame(params: Record<string, unknown>) {
+  checkAutoLayout(params, "NONE");
   const parent = await getParentNode(params.parentId);
   const frame = figma.createFrame();
   frame.name = String(params.name || "Frame");
@@ -1002,6 +1023,7 @@ async function setStrokes(params: Record<string, unknown>) {
 }
 
 async function moveNodes(params: Record<string, unknown>) {
+  requireOneOf(params, ["x", "y"]);
   return mutateNodes(params, "move_nodes", (node) => {
     requireMixin(node, "x", "position");
     if (params.x != null) node.x = Number(params.x);
@@ -1011,6 +1033,7 @@ async function moveNodes(params: Record<string, unknown>) {
 }
 
 async function resizeNodes(params: Record<string, unknown>) {
+  requireOneOf(params, ["width", "height"]);
   return mutateNodes(params, "resize_nodes", (node) => {
     if (typeof node.resize !== "function") throw new Error("Node does not support resize.");
     node.resize(Number(params.width ?? node.width), Number(params.height ?? node.height));
@@ -1048,13 +1071,13 @@ async function setOpacity(params: Record<string, unknown>) {
 }
 
 async function setCornerRadius(params: Record<string, unknown>) {
+  const corners = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"].filter((key) => params[key] != null);
+  if (corners.length === 0) requireOneOf(params, ["cornerRadius"]);
   return mutateNodes(params, "set_corner_radius", (node) => {
     requireMixin(node, "cornerRadius", "corner radius");
+    for (const corner of corners) requireMixin(node, corner, corner);
     if (params.cornerRadius != null) node.cornerRadius = Number(params.cornerRadius);
-    if (params.topLeftRadius != null && "topLeftRadius" in node) node.topLeftRadius = Number(params.topLeftRadius);
-    if (params.topRightRadius != null && "topRightRadius" in node) node.topRightRadius = Number(params.topRightRadius);
-    if (params.bottomLeftRadius != null && "bottomLeftRadius" in node) node.bottomLeftRadius = Number(params.bottomLeftRadius);
-    if (params.bottomRightRadius != null && "bottomRightRadius" in node) node.bottomRightRadius = Number(params.bottomRightRadius);
+    for (const corner of corners) node[corner] = Number(params[corner]);
     return { cornerRadius: isMixed(node.cornerRadius) ? "mixed" : node.cornerRadius };
   });
 }
@@ -1063,6 +1086,7 @@ async function setAutoLayout(params: Record<string, unknown>) {
   const nodes = await requireSceneNodes(getNodeIds(params));
   for (const node of nodes) {
     if (!("layoutMode" in node)) throw new Error(`Node ${node.id} does not support auto layout.`);
+    checkAutoLayout(params, String((node as AnyNode).layoutMode));
   }
   for (const node of nodes) applyAutoLayout(node as AnyNode, params);
   selectAndCommit(nodes);
@@ -1134,6 +1158,7 @@ async function setBlendMode(params: Record<string, unknown>) {
 }
 
 async function setConstraints(params: Record<string, unknown>) {
+  requireOneOf(params, ["horizontal", "vertical"]);
   return mutateNodes(params, "set_constraints", (node) => {
     requireMixin(node, "constraints", "constraints");
     node.constraints = {
@@ -1152,6 +1177,7 @@ async function measureSpacing(params: Record<string, unknown>) {
       nodeId: node.id,
       nodeName: node.name,
       type: node.type,
+      hidden: isHidden(node) || undefined,
       absoluteBounds: bounds,
       bounds: getBounds(node),
       center: {
@@ -1592,9 +1618,9 @@ async function groupNodes(params: Record<string, unknown>) {
 
 async function ungroupNodes(params: Record<string, unknown>) {
   const nodes = await requireSceneNodes(getNodeIds(params));
+  for (const node of nodes) if (node.type !== "GROUP") throw new Error(`Node ${node.id} is not a GROUP.`);
   const results = [];
   for (const node of nodes) {
-    if (node.type !== "GROUP") throw new Error(`Node ${node.id} is not a GROUP.`);
     const children = figma.ungroup(node as GroupNode);
     results.push({ groupId: node.id, children: children.map((child) => ({ id: child.id, name: child.name, type: child.type })) });
   }
@@ -1658,7 +1684,8 @@ async function removeReactions(params: Record<string, unknown>) {
 
 async function getScreenshot(params: Record<string, unknown>) {
   const nodeIds = getNodeIds(params);
-  const found = nodeIds.length > 0 ? await readEach(nodeIds, requireSceneNode) : [figma.currentPage.selection[0] || figma.currentPage];
+  const found = nodeIds.length > 0 ? await readEach(nodeIds, requireSceneNode)
+    : figma.currentPage.selection.length > 0 ? [...figma.currentPage.selection] : [figma.currentPage];
   const format = String(params.format || "PNG").toUpperCase() as "PNG" | "JPG" | "SVG" | "PDF";
   const scale = Number(params.scale || 1);
   const missing = (item: (typeof found)[number]): item is { nodeId: string; error: string } => !("id" in item);
@@ -1828,7 +1855,7 @@ async function requireSceneNode(nodeId: string) {
 }
 
 async function requireSceneNodes(nodeIds: string[]) {
-  if (nodeIds.length === 0) throw new Error("nodeIds is required.");
+  if (nodeIds.length === 0) throw new Error("nodeId or nodeIds is required.");
   return Promise.all(nodeIds.map(requireSceneNode));
 }
 
@@ -1842,6 +1869,8 @@ function getNodeIds(params: Record<string, unknown>) {
 type SearchReport = Partial<Omit<PageSearchReport, "reason" | "truncated">> & {
   truncated: boolean;
   reason?: PageSearchReport["reason"] | "nodeError";
+  /** The one page a search without nodeId, pageIds or scope looked at. */
+  searched?: { scope: "page"; id: string; name: string };
   errors?: Array<{ nodeId: string; error: string }>;
 };
 
@@ -1897,35 +1926,9 @@ async function runSearch(
   }
   markPageLoaded(figma.currentPage.id);
   const { more } = visitOutcome(await visit(figma.currentPage));
-  return more ? { truncated: true, reason: "limit" } : { truncated: false };
-}
-
-/** findMatches, leaving out hidden layers of instances when the request says so. */
-function findUnder(root: BaseNode, match: Match, params: Record<string, unknown>) {
-  return skippingHidden(root, params, () => findMatches(root as any, match)) || [];
-}
-
-/**
- * Runs a synchronous search with figma.skipInvisibleInstanceChildren set as requested. The
- * setting is global to the plugin, so it is restored before anything else can run: held across
- * an await, it leaked into requests running at the same time and could stay on for good.
- */
-function skippingHidden<T>(root: BaseNode, params: Record<string, unknown>, search: () => T): T | undefined {
-  if (params.skipInvisibleInstanceChildren !== true) return search();
-  if (isHidden(root) && isInsideInstance(root)) return undefined; // cannot be read at all while the setting is on
-  const settings = figma as any;
-  const previous = settings.skipInvisibleInstanceChildren;
-  settings.skipInvisibleInstanceChildren = true;
-  try {
-    return search();
-  } finally {
-    settings.skipInvisibleInstanceChildren = previous;
-  }
-}
-
-function isInsideInstance(node: BaseNode) {
-  for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === "INSTANCE") return true;
-  return false;
+  // Without this, "nothing found" on the open page reads like "not in this file".
+  const searched = { scope: "page" as const, id: figma.currentPage.id, name: figma.currentPage.name };
+  return more ? { searched, truncated: true, reason: "limit" } : { searched, truncated: false };
 }
 
 function pageOf(node: BaseNode): PageNode | undefined {
@@ -1964,7 +1967,10 @@ async function getNodesFromParamsOrSelection(params: Record<string, unknown>) {
 
 async function getNodesForMeasurement(params: Record<string, unknown>) {
   const nodeIds = getNodeIds(params);
-  if (nodeIds.length === 0) return [...figma.currentPage.selection] as SceneNode[];
+  if (nodeIds.length === 0) {
+    if (figma.currentPage.selection.length === 0) throw new Error("Nothing is selected in Figma; pass nodeId or nodeIds.");
+    return [...figma.currentPage.selection] as SceneNode[];
+  }
   const nodes = await requireSceneNodes(nodeIds);
   // A single node: measure its children.
   if (!Array.isArray(params.nodeIds) && "children" in nodes[0]) return [...(nodes[0] as FrameNode).children] as SceneNode[];
@@ -1973,7 +1979,7 @@ async function getNodesForMeasurement(params: Record<string, unknown>) {
 
 /** Bounds in page coordinates: x and y of the node itself are relative to its parent. */
 function requireBounds(node: SceneNode) {
-  const bounds = getAbsoluteBounds(node) || getBounds(node);
+  const bounds = getAbsoluteBounds(node);
   if (!bounds) throw new Error(`Node ${node.id} does not have measurable bounds.`);
   return bounds;
 }
@@ -2134,6 +2140,15 @@ function hexToRgba(hex: string) {
   const full = digits.length <= 4 ? digits.split("").map((char) => char + char).join("") : digits;
   const channel = (index: number) => Number.parseInt(full.slice(index * 2, index * 2 + 2), 16) / 255;
   return { r: channel(0), g: channel(1), b: channel(2), a: full.length === 8 ? channel(3) : 1 };
+}
+
+const AUTO_LAYOUT_FIELDS = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "itemSpacing", "primaryAxisAlignItems", "counterAxisAlignItems"];
+
+/** Padding and spacing do nothing without auto layout; say so instead of dropping them. */
+function checkAutoLayout(params: Record<string, unknown>, current: string) {
+  if (String(params.layoutMode || current) !== "NONE") return;
+  const unused = AUTO_LAYOUT_FIELDS.filter((key) => params[key] != null);
+  if (unused.length > 0) throw new Error(`${unused.join(", ")} need auto layout: give layoutMode HORIZONTAL or VERTICAL.`);
 }
 
 function applyAutoLayout(frame: AnyNode, params: Record<string, unknown>) {
@@ -2395,9 +2410,16 @@ async function mutateNodes(
       results.push({ nodeId: node.id, nodeName: node.name, ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   }
+  // A change that failed everywhere is an error; one that failed on some nodes says on how many.
+  const failures = results.filter((result) => !result.ok) as Array<{ nodeId: string; error: string }>;
+  if (failures.length === nodes.length) throw new Error(`${type} changed nothing. ${failures.map((item) => `${item.nodeId}: ${item.error}`).join(" | ")}`);
   if (select) selectAndCommit(nodes);
   else figma.commitUndo();
-  return { type, count: results.length, results };
+  return { type, count: results.length - failures.length, ...(failures.length > 0 ? { failed: failures.length } : {}), results };
+}
+
+function requireOneOf(params: Record<string, unknown>, keys: string[]) {
+  if (keys.every((key) => params[key] == null)) throw new Error(`${keys.join(" or ")} is required.`);
 }
 
 function requireMixin(node: AnyNode, property: string, label: string) {

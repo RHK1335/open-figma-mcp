@@ -1,7 +1,7 @@
 // Tests for server/src/index.ts through a real MCP client: argument checks and files on disk.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -33,12 +33,17 @@ before(async () => {
   plugin = new WebSocket(`ws://127.0.0.1:${port}/ws`);
   await new Promise((resolve) => plugin.on("open", resolve));
   plugin.send(JSON.stringify({ type: "register", role: "plugin" }));
+  sendStatus("Admin", "Cover");
   plugin.on("message", (raw: { toString(): string }) => {
     const { id, command, params } = JSON.parse(raw.toString());
     seen.push(params);
     const ids: string[] = params.nodeIds ?? [params.nodeId];
     const exports = ids.map((nodeId) => (nodeId === "1:2" ? { nodeId, error: "export failed" } : { nodeId, base64: PDF }));
-    plugin.send(JSON.stringify({ id, ok: true, result: /screenshot|pdf/.test(command) ? { exports } : { command } }));
+    if (ids[0] === "9:9") return plugin.send(JSON.stringify({ id, ok: false, error: "Node not found: 9:9" }));
+    const result = /screenshot|pdf/.test(command) ? { exports }
+      : command === "create_screen_frames" ? { projectName: params.projectName, screens: params.screens.map((screen: any, index: number) => ({ ...screen, index, figmaNodeId: screen.key === "gone" ? "9:9" : `7:${index}` })) }
+        : { command };
+    plugin.send(JSON.stringify({ id, ok: true, result }));
   });
   await new Promise((resolve) => setTimeout(resolve, 100));
 });
@@ -49,9 +54,13 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+function sendStatus(fileName: string, pageName: string) {
+  plugin.send(JSON.stringify({ type: "plugin_status", payload: { fileName, pageId: "0:1", pageName, selectionCount: 0 } }));
+}
+
 async function call(name: string, args: Record<string, unknown>) {
   const result = await client.callTool({ name, arguments: args }) as any;
-  return { error: result.isError === true, text: result.content[0].text as string };
+  return { error: result.isError === true, text: result.content[0].text as string, source: result.content[1]?.text as string | undefined };
 }
 
 describe("arguments", () => {
@@ -67,7 +76,11 @@ describe("arguments", () => {
     for (const [name, args] of [
       ["figma_get_design_context", { nodeIds: [] }],
       ["figma_set_fills", { nodeId: "1:1", color: "#12345" }],
-      ["figma_find_replace_text", { nodeIds: ["1:1"], find: "a", replace: "b" }]
+      ["figma_find_replace_text", { nodeIds: ["1:1"], find: "a", replace: "b" }],
+      ["figma_scan_text_nodes", { unique: true }],
+      ["figma_scan_text_nodes", { skipInvisibleInstanceChildren: true }],
+      ["figma_save_screenshots", { items: [{ nodeId: "1:1", outputPath: "c.png", sclae: 2 }] }],
+      ["figma_create_screen_frames", { screens: [{ key: "a", title: "A", widht: 2 }] }]
     ] as const) assert.equal((await call(name, args)).error, true, name);
     assert.equal(seen.length, before, "nothing reached the plugin");
     assert.equal((await call("figma_set_fills", { nodeId: "1:1", color: "#f00f" })).error, false);
@@ -96,5 +109,46 @@ describe("files", () => {
     assert.match(body.results[1].error, /EEXIST/);
     assert.match(body.results[2].error, /outside the allowed/);
     assert.deepEqual(readdirSync(dir).filter((file) => /^[ab]\./.test(file)), ["a.pdf", "b.pdf"]);
+  });
+});
+
+describe("which file an answer comes from", () => {
+  it("is named in every answer from Figma, and follows the connected file", async () => {
+    for (const [name, args] of [
+      ["figma_get_metadata", {}], ["figma_scan_text_nodes", { limit: 1 }], ["figma_set_fills", { nodeId: "1:1", color: "#fff" }],
+      ["figma_export_frames_to_pdf", { nodeIds: ["1:1"] }], ["figma_save_screenshots", { items: [{ nodeId: "1:1", outputPath: "named.pdf" }] }]
+    ] as const) assert.equal((await call(name, args)).source, 'Figma file: "Admin", open page: "Cover" (0:1)', name);
+    sendStatus("Pos", "Login");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.match((await call("figma_get_metadata", {})).source ?? "", /"Pos".*"Login"/);
+    assert.equal(JSON.parse((await call("figma_status", {})).text).bridge.lastPluginStatus.fileName, "Pos");
+  });
+});
+
+describe("screen registry", () => {
+  const registry = path.join(dir, "registry.json");
+
+  it("saves created screens and finds them by key", async () => {
+    assert.deepEqual(JSON.parse((await call("figma_get_screen_registry", {})).text).registry.screens, []);
+    const created = await call("figma_create_screen_frames", { projectName: "P", screens: [{ key: "Ürün Listesi", title: "Ürün" }, { key: "gone", title: "Gone" }] });
+    assert.equal(JSON.parse(created.text).created, 2);
+    assert.equal(JSON.parse(readFileSync(registry, "utf8")).projectName, "P");
+    const found = await call("figma_get_screen", { screenKey: "ürün-listesi" });
+    assert.deepEqual([JSON.parse(found.text).screen.figmaNodeId, JSON.parse(found.text).node, /"Pos"/.test(found.source ?? "")], ["7:0", { command: "get_node" }, true]);
+    assert.match(JSON.parse((await call("figma_get_screen", { screenKey: "gone" })).text).warning, /Node not found: 9:9/);
+    await call("figma_get_design_context", { screenKey: "Ürün Listesi" });
+    assert.equal(seen.at(-1).nodeId, "7:0");
+    await call("figma_create_frame", { screenKey: "Ürün Listesi" });
+    assert.equal(seen.at(-1).parentId, "7:0");
+    const missing = await call("figma_get_design_context", { screenKey: "yok" });
+    assert.deepEqual([missing.error, /No screen registered/.test(missing.text)], [true, true]);
+  });
+
+  it("does not mistake a broken file for an empty registry", async () => {
+    writeFileSync(registry, "{ broken");
+    const result = await call("figma_get_screen_registry", {});
+    assert.deepEqual([result.error, /not valid JSON/.test(result.text)], [true, true]);
+    assert.match(JSON.parse((await call("figma_status", {})).text).registry.error, /not valid JSON/);
+    assert.equal(readFileSync(registry, "utf8"), "{ broken");
   });
 });

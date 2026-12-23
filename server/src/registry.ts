@@ -35,11 +35,18 @@ export class ScreenRegistryStore {
   ) {}
 
   async load(): Promise<ScreenRegistry> {
+    let raw: string;
     try {
-      const raw = await readFile(this.filePath, "utf8");
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT") return this.empty();
+      throw error;
+    }
+    try {
       return JSON.parse(raw) as ScreenRegistry;
     } catch {
-      return this.empty();
+      // Not the same as "no screens": those could be in there.
+      throw new Error(`The screen registry is not valid JSON: ${this.filePath}. Fix or delete the file.`);
     }
   }
 

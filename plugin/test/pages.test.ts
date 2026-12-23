@@ -98,16 +98,26 @@ describe("withLoadRetry", () => {
       withLoadRetry(async () => { calls += 1; time.advance(10000); throw new Error(FIGMA_ERROR); }, { now: time.now, sleep: time.sleep, budgetMs: 25000, attempts: 10 }),
       (error: unknown) => {
         assert.ok(error instanceof FigmaLoadTimeoutError);
-        assert.equal(error.attempts, 3);
-        assert.ok(error.elapsedMs >= 25000);
+        assert.equal(error.attempts, 2);
+        assert.ok(error.elapsedMs <= 25000, "never past the budget");
         return true;
       }
     );
-    assert.equal(calls, 3);
+    assert.equal(calls, 2);
   });
 });
 
 describe("withLoadRetry, hanging load", () => {
+  it("keeps to the budget although timers stand still while Figma loads", async () => {
+    const time = clock();
+    let calls = 0;
+    await assert.rejects(
+      withLoadRetry(async () => { calls += 1; time.advance(22000); throw new Error(FIGMA_ERROR); }, { now: time.now, sleep: time.sleep }),
+      FigmaLoadTimeoutError
+    );
+    assert.deepEqual([calls, time.now() <= 55000], [2, true]);
+  });
+
   it("gives up when the budget ends, even in the middle of an attempt", async () => {
     const startedAt = Date.now();
     await assert.rejects(withLoadRetry(() => new Promise(() => {}), { budgetMs: 100 }), FigmaLoadTimeoutError);

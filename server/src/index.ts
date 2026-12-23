@@ -55,15 +55,34 @@ function registerTool(
       // strict: a misspelled or unsupported argument is an error, not silently ignored.
       inputSchema: z.object(inputSchema).strict()
     },
-    async (args) => jsonText(await handler(args as Record<string, unknown>))
+    async (args) => {
+      const answer = await handler(args as Record<string, unknown>);
+      if (!(answer instanceof FigmaAnswer)) return jsonText(answer);
+      const { content } = jsonText(answer.value);
+      return { content: answer.source ? [...content, { type: "text" as const, text: answer.source }] : content };
+    }
   );
 }
 
 function registerBridgeTool(spec: ToolSpec) {
   registerTool(spec.name, spec.description, spec.inputSchema || {}, async (args) => {
     const params = await prepareBridgeArgs(args, spec.screenTarget || "none");
-    return bridge.request(spec.command, params, effectiveTimeoutMs(spec.timeoutMs));
+    return fromFigma(await bridge.request(spec.command, params, effectiveTimeoutMs(spec.timeoutMs)));
   });
+}
+
+/** An answer read from the open Figma file; its result names that file. */
+class FigmaAnswer {
+  constructor(readonly value: unknown, readonly source: string | undefined) {}
+}
+
+/**
+ * The bridge follows the plugin window opened last, and node ids such as 0:1 exist in every file:
+ * without the file name, an answer from the wrong file looks right.
+ */
+function fromFigma(value: unknown) {
+  const status = bridge.status().lastPluginStatus as { fileName?: string; pageName?: string; pageId?: string } | null;
+  return new FigmaAnswer(value, status?.fileName ? `Figma file: "${status.fileName}", open page: "${status.pageName}" (${status.pageId})` : undefined);
 }
 
 async function prepareBridgeArgs(args: Record<string, unknown>, screenTarget: ScreenTarget) {
@@ -126,12 +145,12 @@ const pageSelector = {
 const searchScope = z.enum(["page", "document"]).optional().describe("Without nodeId: \"page\" (default) searches the current page, \"document\" loads and searches the pages one at a time. A document search that hits its time budget or limit returns what it found with truncated: true and lists searchedPages and skippedPages.");
 const documentSearch = {
   pageIds: z.array(z.string()).min(1).optional().describe("Search only these pages (implies a page-by-page search). Not together with nodeId/nodeIds."),
-  timeBudgetMs: z.number().int().min(1000).max(600000).optional().describe("Page-by-page search: start no new page after this long (default 40000); the result is then partial."),
-  skipInvisibleInstanceChildren: z.boolean().optional().describe("Skip hidden layers inside instances while searching (faster on large files).")
+  timeBudgetMs: z.number().int().min(1000).max(600000).optional().describe("Page-by-page search: start no new page after this long (default 40000); the result is then partial.")
 };
+const includeHidden = z.boolean().optional().describe("false leaves out layers that are not visible (hidden themselves or inside a hidden parent); hiddenSkipped says how many. Default true.");
 const resultPaging = {
   offset: z.number().int().min(0).optional().describe("Skip this many matches; pass nextOffset from a truncated result to get the next part."),
-  includeHidden: z.boolean().optional().describe("false leaves out layers that are not visible (hidden themselves or inside a hidden parent). Default true; such results carry hidden: true.")
+  includeHidden
 };
 const pageHint = {
   pageId: z.string().optional().describe("The page that holds the node(s), if known. It is loaded first, with retries, which helps on very large pages that are not open.")
@@ -157,31 +176,31 @@ registerTool("figma_status", "Check MCP bridge status and the last known Figma p
   return {
     bridge: bridge.status(),
     registryPath: registryStore.filePath,
-    registry: await registryStore.load()
+    registry: await registryStore.load().catch((error) => ({ error: errorText(error) }))
   };
 });
 
 const bridgeTools: ToolSpec[] = [
-  { name: "figma_get_document", command: "get_document", description: "Get a serialized Figma document tree.", inputSchema: { depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional() }, timeoutMs: 60000 },
+  { name: "figma_get_document", command: "get_document", description: "Get a serialized Figma document tree. childCount marks a node whose children were left out by depth (default 2).", inputSchema: { depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional() }, timeoutMs: 60000 },
   { name: "figma_get_metadata", command: "get_metadata", description: "Get Figma file metadata, page list, current page, and selection count." },
   { name: "figma_get_pages", command: "get_pages", description: "List pages in the Figma document." },
-  { name: "figma_get_selection", command: "get_selection", description: "Get the current Figma selection." },
-  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree.", inputSchema: { nodeId: z.string(), depth: z.number().int().min(0).max(6).optional(), ...pageHint }, timeoutMs: 120000 },
-  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table. A node that cannot be read comes back as { nodeId, error }.", inputSchema: { nodeIds: z.array(z.string()).min(1), depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 120000 },
-  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds returns one tree per id. Same fields as figma_get_node. childCount marks a node whose children were left out by depth.", inputSchema: { ...nodeSelector, depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
+  { name: "figma_get_selection", command: "get_selection", description: "Get the selected nodes with their direct children. childCount marks a node whose children were left out." },
+  { name: "figma_get_node", command: "get_node", description: "Get one node by Figma node ID (detail: full). Besides bounds/fills/strokes it reports stroke weight/align/dash, auto layout and Fixed/Hug/Fill sizing, text details and styled segments, component and instance properties, constraints, bound variable names (vars), style names, masks and effects. The root's refs table lists collection/type/remote/key for the variables and styles named in the tree. childCount marks a node whose children were left out by depth (default 2). hidden: true means the node is not on the canvas, whatever its own visible says.", inputSchema: { nodeId: z.string(), depth: z.number().int().min(0).max(6).optional(), ...pageHint }, timeoutMs: 120000 },
+  { name: "figma_get_nodes_info", command: "get_nodes_info", description: "Get multiple nodes by Figma node IDs. Same fields as figma_get_node; each root carries its own refs table. childCount marks a node whose children were left out by depth (default 1). A node that cannot be read comes back as { nodeId, error }.", inputSchema: { nodeIds: z.array(z.string()).min(1), depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, timeoutMs: 120000 },
+  { name: "figma_get_design_context", command: "get_design_context", description: "Get a depth-limited tree for the current selection, current page, node, or screen. With nodeIds, or several selected nodes, returns one tree per node. Same fields as figma_get_node. childCount marks a node whose children were left out by depth.", inputSchema: { ...nodeSelector, depth: z.number().int().min(0).max(6).optional(), detail: z.enum(["minimal", "compact", "full"]).optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
   { name: "figma_search_nodes", command: "search_nodes", description: "Search nodes by name and optional type under the current page, the whole document, or one or more nodes. truncated: true means there are more matches (continue with nextOffset). Results name their page (see pages), parentId and absoluteBounds.", inputSchema: { query: z.string().optional(), ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, types: z.array(z.string()).optional(), limit: z.number().int().min(1).max(500).optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under one or more nodes, a screen, the current page, or the whole document. truncated: true means there are more matches (continue with nextOffset). hidden: true marks text that is not visible.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, detail: z.enum(["minimal", "compact"]).optional().describe("minimal returns only id and characters (and hidden); use it for large scans."), unique: z.boolean().optional().describe("Return each distinct text once, with the first node's id and a count."), limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
+  { name: "figma_scan_text_nodes", command: "scan_text_nodes", description: "Scan text nodes under one or more nodes, a screen, the current page, or the whole document. truncated: true means there are more matches (continue with nextOffset). hidden: true marks text that is not visible. characters is the typed text; textCase says when the canvas shows it differently (e.g. UPPER).", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, detail: z.enum(["minimal", "compact"]).optional().describe("minimal returns only id and characters (plus hidden and textCase). For large scans when only the wording matters; never for font, color, size or position."), limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
   { name: "figma_scan_nodes_by_types", command: "scan_nodes_by_types", description: "Scan nodes by Figma node type under one or more nodes, a screen, the current page, or the whole document. truncated: true means there are more matches (continue with nextOffset).", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, ...resultPaging, types: z.array(z.string()).min(1), limit: z.number().int().min(1).max(2000).optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_get_reactions", command: "get_reactions", description: "Get prototype reactions for a node.", inputSchema: { nodeId: z.string() } },
+  { name: "figma_get_reactions", command: "get_reactions", description: "Get prototype reactions for a node. nodesInsideWithReactions lists the nodes below it that have their own.", inputSchema: { nodeId: z.string() } },
   { name: "figma_get_viewport", command: "get_viewport", description: "Get the current Figma viewport center and zoom." },
-  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or one or more nodes, including every font of mixed text.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, includeAvailable: z.boolean().optional() }, screenTarget: "node", timeoutMs: 60000 },
-  { name: "figma_get_styles", command: "get_styles", description: "List local paint, text, effect, and grid styles." },
-  { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List local variable collections and variables. With nodeId, instead lists every variable bound under that node, including library (remote) variables. values gives the final value per mode (colors as hex, aliases followed to the end, with the alias names).", inputSchema: { nodeId: z.string().optional() }, timeoutMs: 60000 },
-  { name: "figma_get_local_components", command: "get_local_components", description: "List components defined in this Figma file (all pages). Variants are grouped under their component set, with property definitions.", timeoutMs: 60000 },
+  { name: "figma_get_fonts", command: "get_fonts", description: "List fonts used under the current page, the whole document, or one or more nodes, including every font of mixed text.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch, includeHidden, includeAvailable: z.boolean().optional() }, screenTarget: "node", timeoutMs: 60000 },
+  { name: "figma_get_styles", command: "get_styles", description: "List the paint, text, effect, and grid styles defined in this file. Styles used from a library are not listed; figma_get_node names them per node." },
+  { name: "figma_get_variable_defs", command: "get_variable_defs", description: "List the variable collections and variables defined in this file (not the ones used from a library). With nodeId, instead lists every variable bound under that node, including library (remote) variables. values gives the final value per mode (colors as hex, aliases followed to the end, with the alias names).", inputSchema: { nodeId: z.string().optional() }, timeoutMs: 60000 },
+  { name: "figma_get_local_components", command: "get_local_components", description: "List components defined in this Figma file (all pages). Variants are grouped under their component set, with property definitions. Components used from a library are not listed.", timeoutMs: 60000 },
   { name: "figma_get_annotations", command: "get_annotations", description: "List Figma annotations (Dev Mode notes) and plugin-data annotations under one or more nodes, the current page, or the whole document.", inputSchema: { ...nodeSelector, scope: searchScope, ...documentSearch }, screenTarget: "node", timeoutMs: 60000 },
   { name: "figma_export_tokens", command: "export_tokens", description: "Export local styles and variables as design tokens." },
   { name: "figma_get_libraries", command: "get_libraries", description: "Get local components, styles, variables, fonts, pages, and file metadata.", inputSchema: { nodeId: z.string().optional(), includeAvailableFonts: z.boolean().optional() }, timeoutMs: 60000 },
-  { name: "figma_search_design_system", command: "search_design_system", description: "Search local components, styles, variables, fonts (of the current page), and pages. Only the requested types are collected; matches gives the full count per type when the limit cuts results.", inputSchema: { query: z.string().optional(), types: z.array(designSystemType).optional(), limit: z.number().int().min(1).max(500).optional() }, timeoutMs: 60000 },
+  { name: "figma_search_design_system", command: "search_design_system", description: "Search components, styles and variables defined in this file (not libraries), fonts of the open page only (fontsFrom), and pages. No match does not mean the design does not use it. Only the requested types are collected; matches gives the full count per type when the limit cuts results.", inputSchema: { query: z.string().optional(), types: z.array(designSystemType).optional(), limit: z.number().int().min(1).max(500).optional() }, timeoutMs: 60000 },
 
   { name: "figma_create_frame", command: "create_frame", description: "Create a frame on the current page or inside a registered screen.", inputSchema: { ...parentSelector, ...positionSize, name: z.string().optional(), fillColor: color, layoutMode: z.enum(["NONE", "HORIZONTAL", "VERTICAL"]).optional(), paddingTop: z.number().optional(), paddingRight: z.number().optional(), paddingBottom: z.number().optional(), paddingLeft: z.number().optional(), itemSpacing: z.number().optional(), primaryAxisAlignItems: z.string().optional(), counterAxisAlignItems: z.string().optional() }, screenTarget: "parent" },
   { name: "figma_create_rectangle", command: "create_rectangle", description: "Create a rectangle on the current page or inside a registered screen.", inputSchema: { ...parentSelector, ...positionSize, name: z.string().optional(), fillColor: color, cornerRadius: z.number().optional() }, screenTarget: "parent" },
@@ -244,7 +263,7 @@ const bridgeTools: ToolSpec[] = [
   { name: "figma_set_reactions", command: "set_reactions", description: "Set prototype reactions on a node.", inputSchema: { nodeId: z.string(), reactions: z.array(z.record(z.unknown())).optional() } },
   { name: "figma_remove_reactions", command: "remove_reactions", description: "Remove prototype reactions from a node.", inputSchema: { nodeId: z.string() } },
 
-  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64.", inputSchema: { ...nodeSelector, format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
+  { name: "figma_get_screenshot", command: "get_screenshot", description: "Export one or more nodes as PNG, JPG, SVG, or PDF base64. Without ids: every selected node, or the open page.", inputSchema: { ...nodeSelector, format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional(), ...pageHint }, screenTarget: "node", timeoutMs: 120000 },
   { name: "figma_generate_diagram", command: "generate_diagram", description: "Create a structured diagram frame with boxes and connector lines.", inputSchema: { ...parentSelector, name: z.string().optional(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), backgroundColor: color, nodes: z.array(diagramNode).min(1), edges: z.array(diagramEdge).optional() }, screenTarget: "parent", timeoutMs: 120000 },
   { name: "figma_generate_screen", command: "generate_screen", description: "Create a structured app screen from JSON elements.", inputSchema: { ...parentSelector, name: z.string(), x: z.number().optional(), y: z.number().optional(), width: z.number().optional(), height: z.number().optional(), backgroundColor: color, elements: z.array(screenElement).min(1) }, screenTarget: "parent", timeoutMs: 120000 }
 ];
@@ -261,8 +280,8 @@ registerTool(
   async (args) => {
     const params = await prepareBridgeArgs({ ...args, format: "PDF" }, "none");
     const result = await bridge.request("export_frames_to_pdf", params, 120000) as ExportResponse;
-    if (!args.outputPath) return result;
-    return writeExports(result, String(args.outputPath), "pdf");
+    if (!args.outputPath) return fromFigma(result);
+    return fromFigma(await writeExports(result, String(args.outputPath), "pdf"));
   }
 );
 
@@ -270,11 +289,11 @@ registerTool(
   "figma_save_screenshots",
   "Export screenshots and save them to disk.",
   {
-    items: z.array(z.object({ nodeId: z.string(), outputPath: z.string(), format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional() })),
+    items: z.array(z.object({ nodeId: z.string(), outputPath: z.string(), format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(), scale: z.number().optional() }).strict()),
     format: z.enum(["PNG", "JPG", "SVG", "PDF"]).optional(),
     scale: z.number().optional()
   },
-  async (args) => saveScreenshots(args)
+  async (args) => fromFigma(await saveScreenshots(args))
 );
 
 registerTool(
@@ -298,7 +317,7 @@ registerTool(
         type: z.string().optional(),
         width: z.number().optional(),
         height: z.number().optional()
-      })
+      }).strict()
     )
   },
   async (args) => {
@@ -323,7 +342,7 @@ registerTool(
     if (!screen) throw new Error(`No screen registered for key "${String(args.screenKey)}".`);
     try {
       const node = await bridge.request("get_node", { nodeId: screen.figmaNodeId });
-      return { screen, node };
+      return fromFigma({ screen, node });
     } catch (error) {
       return { screen, warning: error instanceof Error ? error.message : String(error) };
     }

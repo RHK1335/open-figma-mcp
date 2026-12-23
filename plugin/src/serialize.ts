@@ -73,12 +73,19 @@ export function createContext(detail: DetailLevel = "compact"): SerializeContext
 export async function serializeTree(node: any, depth: number, ctx: SerializeContext, withRefs = true): Promise<Record<string, unknown>> {
   const usage: Usage = { variables: new Set(), styles: new Set() };
   const out = await serializeNodeInner(node, depth, ctx, usage);
-  if (withRefs && ctx.detail !== "minimal") {
+  // visible is the node's own setting; a hidden parent outside this tree would go unnoticed.
+  if (isHidden(node)) out.hidden = true;
+  if (withRefs && ctx.detail === "minimal") {
+    out.omitted = MINIMAL_OMITS;
+  } else if (withRefs) {
     const refs = await buildRefs(usage, ctx);
     if (refs) out.refs = refs;
   }
   return out;
 }
+
+/** Said in every minimal answer: without it, a node with a fill or a component looks like one without. */
+const MINIMAL_OMITS = "detail is minimal: styles, layout, text formatting, component info and variables are left out of every node";
 
 /** Backward-compatible entry point used by write commands for their return values. */
 export async function serializeNode(node: any, depth: number, detail: DetailLevel): Promise<unknown> {
@@ -139,7 +146,8 @@ async function serializeStyles(n: AnyNode, ctx: SerializeContext, usage: Usage) 
   const styles: Record<string, unknown> = {};
 
   const fills = safe(() => n.fills);
-  if (Array.isArray(fills) && fills.length > 0) styles.fills = serializePaints(fills, ctx.detail);
+  if (isMixed(fills)) styles.fills = "mixed";
+  else if (Array.isArray(fills) && fills.length > 0) styles.fills = serializePaints(fills, ctx.detail);
   const strokes = safe(() => n.strokes);
   if (Array.isArray(strokes) && strokes.length > 0) {
     styles.strokes = serializePaints(strokes, ctx.detail);
@@ -174,6 +182,10 @@ async function serializeStyles(n: AnyNode, ctx: SerializeContext, usage: Usage) 
   }
 
   if (safe(() => n.clipsContent) === true) styles.clipsContent = true;
+  const overflow = safe(() => n.overflowDirection);
+  if (typeof overflow === "string" && overflow !== "NONE") styles.overflowDirection = overflow;
+  const layoutGrids = safe(() => n.layoutGrids);
+  if (Array.isArray(layoutGrids) && layoutGrids.length > 0) styles.layoutGrids = layoutGrids;
 
   const autoLayout = serializeAutoLayout(n);
   if (autoLayout) styles.autoLayout = autoLayout;
@@ -217,7 +229,8 @@ function serializeAutoLayout(n: AnyNode) {
     paddingRight: safe(() => n.paddingRight),
     paddingBottom: safe(() => n.paddingBottom),
     paddingLeft: safe(() => n.paddingLeft),
-    itemSpacing: safe(() => n.itemSpacing),
+    // Figma keeps the last number while the gap is set to Auto, but does not use it.
+    itemSpacing: safe(() => n.primaryAxisAlignItems) === "SPACE_BETWEEN" ? "auto" : safe(() => n.itemSpacing),
     primaryAxisAlignItems: safe(() => n.primaryAxisAlignItems),
     counterAxisAlignItems: safe(() => n.counterAxisAlignItems)
   };
@@ -228,6 +241,16 @@ function serializeAutoLayout(n: AnyNode) {
     if (typeof counterSpacing === "number" && counterSpacing !== 0) block.counterAxisSpacing = counterSpacing;
     const alignContent = safe(() => n.counterAxisAlignContent);
     if (typeof alignContent === "string" && alignContent !== "AUTO") block.counterAxisAlignContent = alignContent;
+  }
+  if (n.layoutMode === "GRID") {
+    for (const key of ["gridRowCount", "gridColumnCount", "gridRowGap", "gridColumnGap"]) {
+      const value = safe(() => n[key]);
+      if (typeof value === "number") block[key] = value;
+    }
+    for (const key of ["gridRowSizes", "gridColumnSizes"]) {
+      const sizes = safe(() => n[key].map((track: any) => (track.value === undefined ? { type: track.type } : { type: track.type, value: track.value })));
+      if (Array.isArray(sizes)) block[key] = sizes;
+    }
   }
   if (safe(() => n.itemReverseZIndex) === true) block.itemReverseZIndex = true;
   if (safe(() => n.strokesIncludedInLayout) === true) block.strokesIncludedInLayout = true;
@@ -249,6 +272,18 @@ function serializeLayoutChild(n: AnyNode) {
     if (typeof grow === "number" && grow !== 0) layout.grow = grow;
     if (safe(() => n.layoutAlign) === "STRETCH") layout.align = "STRETCH";
     if (safe(() => n.layoutPositioning) === "ABSOLUTE") layout.positioning = "ABSOLUTE";
+  }
+  if (inAutoLayout && safe(() => parent.layoutMode) === "GRID") {
+    for (const key of ["gridRowAnchorIndex", "gridColumnAnchorIndex", "gridRowSpan", "gridColumnSpan"]) {
+      const value = safe(() => n[key]);
+      if (typeof value === "number") layout[key] = value;
+    }
+  }
+  if (!inAutoLayout || layout.positioning === "ABSOLUTE") {
+    const constraints = safe(() => n.constraints);
+    if (constraints && (constraints.horizontal !== "MIN" || constraints.vertical !== "MIN")) {
+      layout.constraints = { horizontal: constraints.horizontal, vertical: constraints.vertical };
+    }
   }
   for (const key of ["minWidth", "maxWidth", "minHeight", "maxHeight"]) {
     const value = safe(() => n[key]);
@@ -308,13 +343,11 @@ function serializePaint(paint: any, detail: DetailLevel): unknown {
     if (paint.scaleMode) out.scaleMode = paint.scaleMode;
     if (paint.scaleMode === "TILE" && typeof paint.scalingFactor === "number" && paint.scalingFactor !== 1) out.scalingFactor = round(paint.scalingFactor);
     if (typeof paint.rotation === "number" && paint.rotation !== 0) out.rotation = paint.rotation;
-    if (detail === "full") {
-      if (paint.filters) {
-        const filters = Object.fromEntries(Object.entries(paint.filters).filter(([, value]) => typeof value === "number" && value !== 0));
-        if (Object.keys(filters).length > 0) out.filters = filters;
-      }
-      if (paint.scaleMode === "CROP" && Array.isArray(paint.imageTransform)) out.imageTransform = paint.imageTransform;
+    if (paint.filters) {
+      const filters = Object.fromEntries(Object.entries(paint.filters).filter(([, value]) => typeof value === "number" && value !== 0));
+      if (Object.keys(filters).length > 0) out.filters = filters;
     }
+    if (paint.scaleMode === "CROP" && Array.isArray(paint.imageTransform)) out.imageTransform = paint.imageTransform;
   }
   return out;
 }
@@ -361,7 +394,7 @@ function serializeEffect(effect: any) {
 // ---------------------------------------------------------------------------
 // Text
 
-const TEXT_SEGMENT_FIELDS = ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills", "textStyleId", "fillStyleId"];
+const TEXT_SEGMENT_FIELDS = ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills", "textStyleId", "fillStyleId", "hyperlink", "listOptions"];
 
 async function serializeText(t: AnyNode, ctx: SerializeContext, usage: Usage) {
   const text: Record<string, unknown> = {};
@@ -403,6 +436,23 @@ async function serializeText(t: AnyNode, ctx: SerializeContext, usage: Usage) {
   if (typeof maxLines === "number") text.maxLines = maxLines;
   const leadingTrim = safe(() => t.leadingTrim);
   if (typeof leadingTrim === "string" && leadingTrim !== "NONE") text.leadingTrim = leadingTrim;
+
+  if (safe(() => t.hasMissingFont) === true) text.missingFont = true;
+  const hyperlink = safe(() => t.hyperlink);
+  if (isMixed(hyperlink)) {
+    mixed.push("hyperlink");
+    text.hyperlink = "mixed";
+  } else if (hyperlink) {
+    text.hyperlink = hyperlink;
+  }
+  // Bullets and numbers are not part of characters.
+  const list = safe(() => t.getRangeListOptions(0, t.characters.length));
+  if (isMixed(list)) {
+    mixed.push("listOptions");
+    text.list = "mixed";
+  } else if (list?.type && list.type !== "NONE") {
+    text.list = list.type;
+  }
 
   const autoLineHeight = measureAutoLineHeight(t, text);
   if (autoLineHeight !== undefined) text.lineHeightPx = autoLineHeight;
@@ -477,6 +527,10 @@ async function serializeTextSegment(segment: any, fields: string[], ctx: Seriali
       if (value) out.textStyle = await resolveStyle(value, ctx, usage);
     } else if (field === "fillStyleId") {
       if (value) out.fillStyle = await resolveStyle(value, ctx, usage);
+    } else if (field === "listOptions") {
+      if (value.type !== "NONE") out.list = value.type;
+    } else if (field === "hyperlink") {
+      if (value) out.hyperlink = value;
     } else {
       out[field] = value;
     }
@@ -493,7 +547,7 @@ async function addComponentInfo(n: AnyNode, out: Record<string, unknown>, ctx: S
 
   if (n.type === "INSTANCE") {
     const main = await getMainComponent(n, ctx);
-    if (main) out.component = describeMainComponent(main);
+    out.component = main ? describeMainComponent(main) : { unresolved: true };
     const props = safe(() => n.componentProperties);
     if (props && typeof props === "object" && Object.keys(props).length > 0) {
       const serialized: Record<string, unknown> = {};
@@ -605,10 +659,16 @@ function isAlias(value: any): value is { id: string; type?: string } {
   return !!value && typeof value === "object" && typeof value.id === "string" && (value.type === "VARIABLE_ALIAS" || value.type === undefined);
 }
 
+/** Variable name per paint; for a gradient, a list with the name per stop. null where nothing is bound. */
 async function paintVars(paints: readonly any[], ctx: SerializeContext, usage: Usage) {
-  const names = await Promise.all(paints.map((paint) => {
-    const alias = paint?.boundVariables?.color;
+  const colorVar = (item: any): Promise<string | null> => {
+    const alias = item?.boundVariables?.color;
     return isAlias(alias) ? resolveVariable(alias.id, ctx, usage) : Promise.resolve(null);
+  };
+  const names = await Promise.all(paints.map(async (paint) => {
+    if (!Array.isArray(paint?.gradientStops)) return colorVar(paint);
+    const stops = await Promise.all(paint.gradientStops.map(colorVar));
+    return stops.some((name) => name != null) ? stops : null;
   }));
   return names.some((name) => name != null) ? names : undefined;
 }
@@ -919,6 +979,7 @@ export async function summarizeComponent(node: AnyNode) {
   if (node.type === "COMPONENT_SET") {
     const variants = (safe(() => node.children) || []).filter((child: any) => child.type === "COMPONENT");
     out.variantCount = variants.length;
+    if (variants.length > MAX_VARIANTS_LISTED) out.variantsTruncated = true;
     out.variants = variants.slice(0, MAX_VARIANTS_LISTED).map((variant: any) => {
       const entry: Record<string, unknown> = { id: variant.id, key: safe(() => variant.key), name: variant.name };
       const variantDescription = safe(() => variant.description);

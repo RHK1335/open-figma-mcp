@@ -122,7 +122,8 @@ const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(r
  * at once. After the last attempt the error is a FigmaLoadTimeoutError carrying the
  * attempt count and elapsed time; describe it with loadTimeoutMessage. An attempt can take
  * far longer than Figma's nominal 10 s (35 s was seen), so each one is also cut off when the
- * budget ends. Figma keeps loading in the background, so a later call may succeed at once.
+ * budget ends. That cut alone is not enough: timers can stand still in the plugin while Figma
+ * loads (87 s was seen with a 55 s budget), so no attempt is started that would not fit. Figma keeps loading in the background, so a later call may succeed at once.
  */
 export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const attempts = Math.max(1, options.attempts ?? 5);
@@ -134,13 +135,16 @@ export async function withLoadRetry<T>(fn: () => Promise<T>, options: RetryOptio
   let attempt = 0;
   for (;;) {
     attempt += 1;
+    const attemptStart = now();
     try {
       return await withinBudget(fn(), budgetMs - (now() - start));
     } catch (error) {
       if (error instanceof BudgetSpentError) throw new FigmaLoadTimeoutError(error.message, attempt, now() - start, error.message);
       if (!isFigmaLoadTimeout(error)) throw error;
       const elapsedMs = now() - start;
-      if (attempt >= attempts || elapsedMs >= budgetMs) {
+      // Another attempt will probably take as long as this one: stop if that would pass the budget.
+      const next = now() - attemptStart;
+      if (attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
         throw new FigmaLoadTimeoutError(
           error instanceof Error ? error.message : String(error),
           attempt,

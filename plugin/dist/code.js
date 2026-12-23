@@ -48,12 +48,16 @@
   async function serializeTree(node, depth, ctx, withRefs = true) {
     const usage = { variables: /* @__PURE__ */ new Set(), styles: /* @__PURE__ */ new Set() };
     const out = await serializeNodeInner(node, depth, ctx, usage);
-    if (withRefs && ctx.detail !== "minimal") {
+    if (isHidden(node)) out.hidden = true;
+    if (withRefs && ctx.detail === "minimal") {
+      out.omitted = MINIMAL_OMITS;
+    } else if (withRefs) {
       const refs = await buildRefs(usage, ctx);
       if (refs) out.refs = refs;
     }
     return out;
   }
+  var MINIMAL_OMITS = "detail is minimal: styles, layout, text formatting, component info and variables are left out of every node";
   async function serializeNode(node, depth, detail) {
     return serializeTree(node, depth, createContext(detail), false);
   }
@@ -104,7 +108,8 @@
   async function serializeStyles(n, ctx, usage) {
     const styles = {};
     const fills = safe(() => n.fills);
-    if (Array.isArray(fills) && fills.length > 0) styles.fills = serializePaints(fills, ctx.detail);
+    if (isMixed(fills)) styles.fills = "mixed";
+    else if (Array.isArray(fills) && fills.length > 0) styles.fills = serializePaints(fills, ctx.detail);
     const strokes = safe(() => n.strokes);
     if (Array.isArray(strokes) && strokes.length > 0) {
       styles.strokes = serializePaints(strokes, ctx.detail);
@@ -134,6 +139,10 @@
       if (styleRef) styles[outKey] = styleRef;
     }
     if (safe(() => n.clipsContent) === true) styles.clipsContent = true;
+    const overflow = safe(() => n.overflowDirection);
+    if (typeof overflow === "string" && overflow !== "NONE") styles.overflowDirection = overflow;
+    const layoutGrids = safe(() => n.layoutGrids);
+    if (Array.isArray(layoutGrids) && layoutGrids.length > 0) styles.layoutGrids = layoutGrids;
     const autoLayout = serializeAutoLayout(n);
     if (autoLayout) styles.autoLayout = autoLayout;
     const layout = serializeLayoutChild(n);
@@ -171,7 +180,8 @@
       paddingRight: safe(() => n.paddingRight),
       paddingBottom: safe(() => n.paddingBottom),
       paddingLeft: safe(() => n.paddingLeft),
-      itemSpacing: safe(() => n.itemSpacing),
+      // Figma keeps the last number while the gap is set to Auto, but does not use it.
+      itemSpacing: safe(() => n.primaryAxisAlignItems) === "SPACE_BETWEEN" ? "auto" : safe(() => n.itemSpacing),
       primaryAxisAlignItems: safe(() => n.primaryAxisAlignItems),
       counterAxisAlignItems: safe(() => n.counterAxisAlignItems)
     };
@@ -182,6 +192,16 @@
       if (typeof counterSpacing === "number" && counterSpacing !== 0) block.counterAxisSpacing = counterSpacing;
       const alignContent = safe(() => n.counterAxisAlignContent);
       if (typeof alignContent === "string" && alignContent !== "AUTO") block.counterAxisAlignContent = alignContent;
+    }
+    if (n.layoutMode === "GRID") {
+      for (const key of ["gridRowCount", "gridColumnCount", "gridRowGap", "gridColumnGap"]) {
+        const value = safe(() => n[key]);
+        if (typeof value === "number") block[key] = value;
+      }
+      for (const key of ["gridRowSizes", "gridColumnSizes"]) {
+        const sizes = safe(() => n[key].map((track) => track.value === void 0 ? { type: track.type } : { type: track.type, value: track.value }));
+        if (Array.isArray(sizes)) block[key] = sizes;
+      }
     }
     if (safe(() => n.itemReverseZIndex) === true) block.itemReverseZIndex = true;
     if (safe(() => n.strokesIncludedInLayout) === true) block.strokesIncludedInLayout = true;
@@ -202,6 +222,18 @@
       if (typeof grow === "number" && grow !== 0) layout.grow = grow;
       if (safe(() => n.layoutAlign) === "STRETCH") layout.align = "STRETCH";
       if (safe(() => n.layoutPositioning) === "ABSOLUTE") layout.positioning = "ABSOLUTE";
+    }
+    if (inAutoLayout && safe(() => parent.layoutMode) === "GRID") {
+      for (const key of ["gridRowAnchorIndex", "gridColumnAnchorIndex", "gridRowSpan", "gridColumnSpan"]) {
+        const value = safe(() => n[key]);
+        if (typeof value === "number") layout[key] = value;
+      }
+    }
+    if (!inAutoLayout || layout.positioning === "ABSOLUTE") {
+      const constraints = safe(() => n.constraints);
+      if (constraints && (constraints.horizontal !== "MIN" || constraints.vertical !== "MIN")) {
+        layout.constraints = { horizontal: constraints.horizontal, vertical: constraints.vertical };
+      }
     }
     for (const key of ["minWidth", "maxWidth", "minHeight", "maxHeight"]) {
       const value = safe(() => n[key]);
@@ -252,13 +284,11 @@
       if (paint.scaleMode) out.scaleMode = paint.scaleMode;
       if (paint.scaleMode === "TILE" && typeof paint.scalingFactor === "number" && paint.scalingFactor !== 1) out.scalingFactor = round(paint.scalingFactor);
       if (typeof paint.rotation === "number" && paint.rotation !== 0) out.rotation = paint.rotation;
-      if (detail === "full") {
-        if (paint.filters) {
-          const filters = Object.fromEntries(Object.entries(paint.filters).filter(([, value]) => typeof value === "number" && value !== 0));
-          if (Object.keys(filters).length > 0) out.filters = filters;
-        }
-        if (paint.scaleMode === "CROP" && Array.isArray(paint.imageTransform)) out.imageTransform = paint.imageTransform;
+      if (paint.filters) {
+        const filters = Object.fromEntries(Object.entries(paint.filters).filter(([, value]) => typeof value === "number" && value !== 0));
+        if (Object.keys(filters).length > 0) out.filters = filters;
       }
+      if (paint.scaleMode === "CROP" && Array.isArray(paint.imageTransform)) out.imageTransform = paint.imageTransform;
     }
     return out;
   }
@@ -294,7 +324,7 @@
     }
     return out;
   }
-  var TEXT_SEGMENT_FIELDS = ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills", "textStyleId", "fillStyleId"];
+  var TEXT_SEGMENT_FIELDS = ["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills", "textStyleId", "fillStyleId", "hyperlink", "listOptions"];
   async function serializeText(t, ctx, usage) {
     const text = {};
     const mixed = [];
@@ -332,6 +362,21 @@
     if (typeof maxLines === "number") text.maxLines = maxLines;
     const leadingTrim = safe(() => t.leadingTrim);
     if (typeof leadingTrim === "string" && leadingTrim !== "NONE") text.leadingTrim = leadingTrim;
+    if (safe(() => t.hasMissingFont) === true) text.missingFont = true;
+    const hyperlink = safe(() => t.hyperlink);
+    if (isMixed(hyperlink)) {
+      mixed.push("hyperlink");
+      text.hyperlink = "mixed";
+    } else if (hyperlink) {
+      text.hyperlink = hyperlink;
+    }
+    const list = safe(() => t.getRangeListOptions(0, t.characters.length));
+    if (isMixed(list)) {
+      mixed.push("listOptions");
+      text.list = "mixed";
+    } else if ((list == null ? void 0 : list.type) && list.type !== "NONE") {
+      text.list = list.type;
+    }
     const autoLineHeight = measureAutoLineHeight(t, text);
     if (autoLineHeight !== void 0) text.lineHeightPx = autoLineHeight;
     const textStyleId = safe(() => t.textStyleId);
@@ -386,6 +431,10 @@
         if (value) out.textStyle = await resolveStyle(value, ctx, usage);
       } else if (field === "fillStyleId") {
         if (value) out.fillStyle = await resolveStyle(value, ctx, usage);
+      } else if (field === "listOptions") {
+        if (value.type !== "NONE") out.list = value.type;
+      } else if (field === "hyperlink") {
+        if (value) out.hyperlink = value;
       } else {
         out[field] = value;
       }
@@ -397,7 +446,7 @@
     const isVariant = n.type === "COMPONENT" && (parent == null ? void 0 : parent.type) === "COMPONENT_SET";
     if (n.type === "INSTANCE") {
       const main = await getMainComponent(n, ctx);
-      if (main) out.component = describeMainComponent(main);
+      out.component = main ? describeMainComponent(main) : { unresolved: true };
       const props = safe(() => n.componentProperties);
       if (props && typeof props === "object" && Object.keys(props).length > 0) {
         const serialized = {};
@@ -499,10 +548,15 @@
     return !!value && typeof value === "object" && typeof value.id === "string" && (value.type === "VARIABLE_ALIAS" || value.type === void 0);
   }
   async function paintVars(paints, ctx, usage) {
-    const names = await Promise.all(paints.map((paint) => {
+    const colorVar = (item) => {
       var _a;
-      const alias = (_a = paint == null ? void 0 : paint.boundVariables) == null ? void 0 : _a.color;
+      const alias = (_a = item == null ? void 0 : item.boundVariables) == null ? void 0 : _a.color;
       return isAlias(alias) ? resolveVariable(alias.id, ctx, usage) : Promise.resolve(null);
+    };
+    const names = await Promise.all(paints.map(async (paint) => {
+      if (!Array.isArray(paint == null ? void 0 : paint.gradientStops)) return colorVar(paint);
+      const stops = await Promise.all(paint.gradientStops.map(colorVar));
+      return stops.some((name) => name != null) ? stops : null;
     }));
     return names.some((name) => name != null) ? names : void 0;
   }
@@ -773,6 +827,7 @@
     if (node.type === "COMPONENT_SET") {
       const variants = (safe(() => node.children) || []).filter((child) => child.type === "COMPONENT");
       out.variantCount = variants.length;
+      if (variants.length > MAX_VARIANTS_LISTED) out.variantsTruncated = true;
       out.variants = variants.slice(0, MAX_VARIANTS_LISTED).map((variant) => {
         const entry = { id: variant.id, key: safe(() => variant.key), name: variant.name };
         const variantDescription = safe(() => variant.description);
@@ -908,13 +963,15 @@
     let attempt = 0;
     for (; ; ) {
       attempt += 1;
+      const attemptStart = now();
       try {
         return await withinBudget(fn(), budgetMs - (now() - start));
       } catch (error) {
         if (error instanceof BudgetSpentError) throw new FigmaLoadTimeoutError(error.message, attempt, now() - start, error.message);
         if (!isFigmaLoadTimeout(error)) throw error;
         const elapsedMs = now() - start;
-        if (attempt >= attempts || elapsedMs >= budgetMs) {
+        const next = now() - attemptStart;
+        if (attempt >= attempts || elapsedMs >= budgetMs || elapsedMs + next > budgetMs) {
           throw new FigmaLoadTimeoutError(
             error instanceof Error ? error.message : String(error),
             attempt,
@@ -1059,6 +1116,7 @@
 
   // plugin/src/code.ts
   figma.showUI(__html__, { width: 280, height: 156 });
+  figma.skipInvisibleInstanceChildren = false;
   figma.ui.onmessage = async (message) => {
     if (!message || !("id" in message)) {
       if ((message == null ? void 0 : message.type) === "ui-ready") postPluginStatus();
@@ -1368,7 +1426,9 @@
     const ctx = createContext(parseDetail(params.detail));
     const nodeIds = getNodeIds(params);
     if (Array.isArray(params.nodeIds)) return readEach(nodeIds, async (id) => serializeTree(await requireNode(id), depth, ctx));
-    const root = nodeIds.length > 0 ? await requireNode(nodeIds[0]) : figma.currentPage.selection[0] || figma.currentPage;
+    const { selection } = figma.currentPage;
+    if (nodeIds.length === 0 && selection.length > 1) return Promise.all(selection.map((node) => serializeTree(node, depth, ctx)));
+    const root = nodeIds.length > 0 ? await requireNode(nodeIds[0]) : selection[0] || figma.currentPage;
     return serializeTree(root, depth, ctx);
   }
   async function searchNodes(params) {
@@ -1390,33 +1450,28 @@
     const results = [];
     const pages = {};
     const seen = /* @__PURE__ */ new Set();
-    const unique = /* @__PURE__ */ new Map();
     const hiddenCache = /* @__PURE__ */ new Map();
     let skipped = 0;
+    let hiddenSkipped = 0;
     const report = await runSearch(params, command, async (root) => {
-      var _a2;
       const page = pageOf(root);
-      for (const node of findUnder(root, options.match, params)) {
+      for (const node of findMatches(root, options.match)) {
         if (manyRoots) {
           if (seen.has(node.id)) continue;
           seen.add(node.id);
         }
-        if (params.includeHidden === false && isHidden(node, hiddenCache)) continue;
-        const key = (_a2 = options.uniqueBy) == null ? void 0 : _a2.call(options, node);
-        if (key !== void 0 && unique.has(key)) {
-          const first = unique.get(key);
-          if (first) first.count = Number(first.count) + 1;
+        if (params.includeHidden === false && isHidden(node, hiddenCache)) {
+          hiddenSkipped += 1;
           continue;
         }
         if (skipped < offset) {
           skipped += 1;
-          if (key !== void 0) unique.set(key, null);
           continue;
         }
         if (results.length >= limit) return { done: true, more: true };
         const entry = await options.toEntry(node);
         if (isHidden(node, hiddenCache)) entry.hidden = true;
-        if (!options.minimal) {
+        if (!options.omitted) {
           if (page) {
             entry.page = page.id;
             pages[page.id] = page.name;
@@ -1426,17 +1481,13 @@
           if (absoluteBounds) entry.absoluteBounds = absoluteBounds;
         }
         if (manyRoots) entry.rootId = root.id;
-        if (key !== void 0) {
-          entry.count = 1;
-          unique.set(key, entry);
-        }
         results.push(entry);
       }
       return { done: results.length >= limit, more: false };
     });
-    return __spreadProps(__spreadValues(__spreadValues(__spreadValues({
+    return __spreadProps(__spreadValues(__spreadValues(__spreadValues(__spreadValues({
       count: results.length
-    }, report), report.reason === "limit" ? { nextOffset: offset + results.length } : {}), options.minimal ? {} : { pages }), {
+    }, report), report.reason === "limit" ? { nextOffset: offset + results.length } : {}), hiddenSkipped > 0 ? { hiddenSkipped } : {}), options.omitted ? { omitted: options.omitted } : { pages }), {
       results
     });
   }
@@ -1460,9 +1511,14 @@
     return collectMatches(params, "scan_text_nodes", {
       match: { types: /* @__PURE__ */ new Set(["TEXT"]) },
       limit: clamp(Number((_a = params.limit) != null ? _a : 500), 1, 2e3),
-      minimal,
-      uniqueBy: params.unique === true ? (node) => String(node.characters) : void 0,
-      toEntry: (node) => minimal ? { id: node.id, characters: node.characters } : describeText(node)
+      omitted: minimal ? "detail is minimal: font, size, color, position, page and parent are left out" : void 0,
+      toEntry: async (node) => {
+        const entry = minimal ? { id: node.id, characters: node.characters } : await describeText(node);
+        const textCase = safe(() => node.textCase);
+        if (isMixed(textCase)) entry.textCase = "mixed";
+        else if (textCase && textCase !== "ORIGINAL") entry.textCase = textCase;
+        return entry;
+      }
     });
     async function describeText(text) {
       const entry = {
@@ -1496,11 +1552,13 @@
   }
   async function getReactions(params) {
     const node = await requireNode(String(params.nodeId));
-    return {
+    const reactionsOf = (item) => safe(() => item.reactions) || [];
+    const inside = typeof node.findAll === "function" ? node.findAll((item) => reactionsOf(item).length > 0) : [];
+    return __spreadValues({
       nodeId: node.id,
       nodeName: node.name,
-      reactions: "reactions" in node ? node.reactions || [] : []
-    };
+      reactions: reactionsOf(node)
+    }, inside.length > 0 ? { nodesInsideWithReactions: inside.map((item) => ({ nodeId: item.id, nodeName: item.name })) } : {});
   }
   function getViewport() {
     const viewport = figma.viewport;
@@ -1512,8 +1570,14 @@
   }
   async function getFonts(params) {
     const used = /* @__PURE__ */ new Map();
+    const hiddenCache = /* @__PURE__ */ new Map();
+    let hiddenSkipped = 0;
     const report = await runSearch(params, "get_fonts", (root) => {
-      for (const node of findUnder(root, { types: /* @__PURE__ */ new Set(["TEXT"]) }, params)) {
+      for (const node of findMatches(root, { types: /* @__PURE__ */ new Set(["TEXT"]) })) {
+        if (params.includeHidden === false && isHidden(node, hiddenCache)) {
+          hiddenSkipped += 1;
+          continue;
+        }
         for (const fontName of fontsOf(node)) used.set(`${fontName.family}::${fontName.style}`, fontName);
       }
       return false;
@@ -1523,7 +1587,7 @@
     if (typeof listFonts === "function" && params.includeAvailable === true) {
       available = await listFonts.call(figma);
     }
-    return __spreadValues({ used: Array.from(used.values()), available }, report);
+    return __spreadValues(__spreadValues({ used: Array.from(used.values()), available }, report), hiddenSkipped > 0 ? { hiddenSkipped } : {});
   }
   function fontsOf(text) {
     if (!isMixed(text.fontName)) return [text.fontName];
@@ -1623,10 +1687,11 @@
     let categories;
     const report = await runSearch(params, "get_annotations", async (root) => {
       const anyRoot = root;
-      const nodes = skippingHidden(root, params, () => typeof anyRoot.findAll === "function" ? anyRoot.findAll(isAnnotated) : []) || [];
+      const nodes = typeof anyRoot.findAll === "function" ? [...anyRoot.findAll(isAnnotated)] : [];
       if (root.type !== "PAGE" && isAnnotated(anyRoot)) nodes.unshift(anyRoot);
       for (const node of nodes) {
         const entry = { nodeId: node.id, nodeName: node.name };
+        if (isHidden(node)) entry.hidden = true;
         const own = notes(node);
         if (own.some((note) => note.categoryId) && !categories) categories = await annotationCategories();
         entry.annotations = own.map((note) => __spreadProps(__spreadValues({}, note), { category: note.categoryId ? categories == null ? void 0 : categories.get(note.categoryId) : void 0 }));
@@ -1660,6 +1725,7 @@
       metadata: getMetadata(),
       pages: getPages(),
       components: components.components,
+      componentsTruncated: components.truncated,
       componentsSkippedPages: components.skippedPages,
       styles,
       variables,
@@ -1709,7 +1775,11 @@
       add("gridStyle", styles.gridStyles);
     }
     if (wants("variable")) add("variable", (await getVariableDefs()).variables);
-    if (wants("font")) add("font", (await getFonts({})).used.map(({ family, style }) => ({ name: `${family} ${style}`.trim(), family, style })));
+    let fontsFrom;
+    if (wants("font")) {
+      fontsFrom = { scope: "page", id: figma.currentPage.id, name: figma.currentPage.name };
+      add("font", (await getFonts({})).used.map(({ family, style }) => ({ name: `${family} ${style}`.trim(), family, style })));
+    }
     add("page", getPages());
     const matched = Object.values(matches).reduce((sum, count) => sum + count, 0);
     return {
@@ -1719,10 +1789,12 @@
       truncated: matched > total || skippedPages !== void 0,
       matches,
       skippedPages,
+      fontsFrom,
       results
     };
   }
   async function createFrame(params) {
+    checkAutoLayout(params, "NONE");
     const parent = await getParentNode(params.parentId);
     const frame = figma.createFrame();
     frame.name = String(params.name || "Frame");
@@ -1913,6 +1985,7 @@
     });
   }
   async function moveNodes(params) {
+    requireOneOf(params, ["x", "y"]);
     return mutateNodes(params, "move_nodes", (node) => {
       requireMixin(node, "x", "position");
       if (params.x != null) node.x = Number(params.x);
@@ -1921,6 +1994,7 @@
     });
   }
   async function resizeNodes(params) {
+    requireOneOf(params, ["width", "height"]);
     return mutateNodes(params, "resize_nodes", (node) => {
       var _a, _b;
       if (typeof node.resize !== "function") throw new Error("Node does not support resize.");
@@ -1955,13 +2029,13 @@
     });
   }
   async function setCornerRadius(params) {
+    const corners = ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"].filter((key) => params[key] != null);
+    if (corners.length === 0) requireOneOf(params, ["cornerRadius"]);
     return mutateNodes(params, "set_corner_radius", (node) => {
       requireMixin(node, "cornerRadius", "corner radius");
+      for (const corner of corners) requireMixin(node, corner, corner);
       if (params.cornerRadius != null) node.cornerRadius = Number(params.cornerRadius);
-      if (params.topLeftRadius != null && "topLeftRadius" in node) node.topLeftRadius = Number(params.topLeftRadius);
-      if (params.topRightRadius != null && "topRightRadius" in node) node.topRightRadius = Number(params.topRightRadius);
-      if (params.bottomLeftRadius != null && "bottomLeftRadius" in node) node.bottomLeftRadius = Number(params.bottomLeftRadius);
-      if (params.bottomRightRadius != null && "bottomRightRadius" in node) node.bottomRightRadius = Number(params.bottomRightRadius);
+      for (const corner of corners) node[corner] = Number(params[corner]);
       return { cornerRadius: isMixed(node.cornerRadius) ? "mixed" : node.cornerRadius };
     });
   }
@@ -1969,6 +2043,7 @@
     const nodes = await requireSceneNodes(getNodeIds(params));
     for (const node of nodes) {
       if (!("layoutMode" in node)) throw new Error(`Node ${node.id} does not support auto layout.`);
+      checkAutoLayout(params, String(node.layoutMode));
     }
     for (const node of nodes) applyAutoLayout(node, params);
     selectAndCommit(nodes);
@@ -2029,6 +2104,7 @@
     });
   }
   async function setConstraints(params) {
+    requireOneOf(params, ["horizontal", "vertical"]);
     return mutateNodes(params, "set_constraints", (node) => {
       requireMixin(node, "constraints", "constraints");
       node.constraints = {
@@ -2046,6 +2122,7 @@
         nodeId: node.id,
         nodeName: node.name,
         type: node.type,
+        hidden: isHidden(node) || void 0,
         absoluteBounds: bounds,
         bounds: getBounds(node),
         center: {
@@ -2444,9 +2521,9 @@
   }
   async function ungroupNodes(params) {
     const nodes = await requireSceneNodes(getNodeIds(params));
+    for (const node of nodes) if (node.type !== "GROUP") throw new Error(`Node ${node.id} is not a GROUP.`);
     const results = [];
     for (const node of nodes) {
-      if (node.type !== "GROUP") throw new Error(`Node ${node.id} is not a GROUP.`);
       const children = figma.ungroup(node);
       results.push({ groupId: node.id, children: children.map((child) => ({ id: child.id, name: child.name, type: child.type })) });
     }
@@ -2503,7 +2580,7 @@
   }
   async function getScreenshot(params) {
     const nodeIds = getNodeIds(params);
-    const found = nodeIds.length > 0 ? await readEach(nodeIds, requireSceneNode) : [figma.currentPage.selection[0] || figma.currentPage];
+    const found = nodeIds.length > 0 ? await readEach(nodeIds, requireSceneNode) : figma.currentPage.selection.length > 0 ? [...figma.currentPage.selection] : [figma.currentPage];
     const format = String(params.format || "PNG").toUpperCase();
     const scale = Number(params.scale || 1);
     const missing = (item) => !("id" in item);
@@ -2660,7 +2737,7 @@
     return node;
   }
   async function requireSceneNodes(nodeIds) {
-    if (nodeIds.length === 0) throw new Error("nodeIds is required.");
+    if (nodeIds.length === 0) throw new Error("nodeId or nodeIds is required.");
     return Promise.all(nodeIds.map(requireSceneNode));
   }
   function getNodeIds(params) {
@@ -2711,26 +2788,8 @@
     }
     markPageLoaded(figma.currentPage.id);
     const { more } = visitOutcome(await visit(figma.currentPage));
-    return more ? { truncated: true, reason: "limit" } : { truncated: false };
-  }
-  function findUnder(root, match, params) {
-    return skippingHidden(root, params, () => findMatches(root, match)) || [];
-  }
-  function skippingHidden(root, params, search) {
-    if (params.skipInvisibleInstanceChildren !== true) return search();
-    if (isHidden(root) && isInsideInstance(root)) return void 0;
-    const settings = figma;
-    const previous = settings.skipInvisibleInstanceChildren;
-    settings.skipInvisibleInstanceChildren = true;
-    try {
-      return search();
-    } finally {
-      settings.skipInvisibleInstanceChildren = previous;
-    }
-  }
-  function isInsideInstance(node) {
-    for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === "INSTANCE") return true;
-    return false;
+    const searched = { scope: "page", id: figma.currentPage.id, name: figma.currentPage.name };
+    return more ? { searched, truncated: true, reason: "limit" } : { searched, truncated: false };
   }
   function pageOf(node) {
     for (let current = node; current; current = current.parent) if (current.type === "PAGE") return current;
@@ -2793,13 +2852,16 @@
   }
   async function getNodesForMeasurement(params) {
     const nodeIds = getNodeIds(params);
-    if (nodeIds.length === 0) return [...figma.currentPage.selection];
+    if (nodeIds.length === 0) {
+      if (figma.currentPage.selection.length === 0) throw new Error("Nothing is selected in Figma; pass nodeId or nodeIds.");
+      return [...figma.currentPage.selection];
+    }
     const nodes = await requireSceneNodes(nodeIds);
     if (!Array.isArray(params.nodeIds) && "children" in nodes[0]) return [...nodes[0].children];
     return nodes;
   }
   function requireBounds(node) {
-    const bounds = getAbsoluteBounds(node) || getBounds(node);
+    const bounds = getAbsoluteBounds(node);
     if (!bounds) throw new Error(`Node ${node.id} does not have measurable bounds.`);
     return bounds;
   }
@@ -2946,6 +3008,12 @@
     const full = digits.length <= 4 ? digits.split("").map((char) => char + char).join("") : digits;
     const channel = (index) => Number.parseInt(full.slice(index * 2, index * 2 + 2), 16) / 255;
     return { r: channel(0), g: channel(1), b: channel(2), a: full.length === 8 ? channel(3) : 1 };
+  }
+  var AUTO_LAYOUT_FIELDS = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "itemSpacing", "primaryAxisAlignItems", "counterAxisAlignItems"];
+  function checkAutoLayout(params, current) {
+    if (String(params.layoutMode || current) !== "NONE") return;
+    const unused = AUTO_LAYOUT_FIELDS.filter((key) => params[key] != null);
+    if (unused.length > 0) throw new Error(`${unused.join(", ")} need auto layout: give layoutMode HORIZONTAL or VERTICAL.`);
   }
   function applyAutoLayout(frame, params) {
     if (params.layoutMode) frame.layoutMode = params.layoutMode;
@@ -3171,9 +3239,14 @@
         results.push({ nodeId: node.id, nodeName: node.name, ok: false, error: error instanceof Error ? error.message : String(error) });
       }
     }
+    const failures = results.filter((result) => !result.ok);
+    if (failures.length === nodes.length) throw new Error(`${type} changed nothing. ${failures.map((item) => `${item.nodeId}: ${item.error}`).join(" | ")}`);
     if (select) selectAndCommit(nodes);
     else figma.commitUndo();
-    return { type, count: results.length, results };
+    return __spreadProps(__spreadValues({ type, count: results.length - failures.length }, failures.length > 0 ? { failed: failures.length } : {}), { results });
+  }
+  function requireOneOf(params, keys) {
+    if (keys.every((key) => params[key] == null)) throw new Error(`${keys.join(" or ")} is required.`);
   }
   function requireMixin(node, property, label) {
     if (!(property in node)) throw new Error(`Node does not support ${label}.`);

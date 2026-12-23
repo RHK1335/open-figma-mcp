@@ -657,3 +657,78 @@ describe("output hygiene", () => {
     assert.equal(out.children[0].refs, undefined);
   });
 });
+
+describe("nothing is left out silently", () => {
+  const styles = async (props: Fake, parent?: Fake) => {
+    const target = node("FRAME", "1:1", "F", frameProps(props));
+    if (parent) link(parent, [target]);
+    return (await serializeTree(target, 0, createContext("compact")) as any).styles;
+  };
+
+  it("says the gap is automatic when Figma ignores the stored number", async () => {
+    const layout = { layoutMode: "HORIZONTAL", itemSpacing: 24 };
+    assert.equal((await styles({ ...layout, primaryAxisAlignItems: "SPACE_BETWEEN" })).autoLayout.itemSpacing, "auto");
+    assert.equal((await styles({ ...layout, primaryAxisAlignItems: "MIN" })).autoLayout.itemSpacing, 24);
+  });
+
+  it("reports grid layouts and the place of a child in them", async () => {
+    const grid = { layoutMode: "GRID", gridRowCount: 1, gridColumnCount: 2, gridRowGap: 0, gridColumnGap: 8, gridRowSizes: [{ type: "HUG" }], gridColumnSizes: [{ type: "FLEX", value: 1 }, { type: "FIXED", value: 80 }] };
+    const { autoLayout } = await styles(grid);
+    assert.deepEqual([autoLayout.gridColumnCount, autoLayout.gridRowGap, autoLayout.gridColumnGap, autoLayout.gridColumnSizes[1]], [2, 0, 8, { type: "FIXED", value: 80 }]);
+    assert.deepEqual(autoLayout.gridRowSizes, [{ type: "HUG" }]);
+    const child = await styles({ gridRowAnchorIndex: 0, gridColumnAnchorIndex: 1, gridRowSpan: 1, gridColumnSpan: 1 }, node("FRAME", "0:5", "Grid", frameProps(grid)));
+    assert.deepEqual([child.layout.gridColumnAnchorIndex, child.layout.gridColumnSpan], [1, 1]);
+  });
+
+  it("reports constraints where they apply", async () => {
+    const constraints = { horizontal: "STRETCH", vertical: "MIN" };
+    assert.deepEqual((await styles({ constraints })).layout.constraints, constraints);
+    assert.equal((await styles({ constraints: { horizontal: "MIN", vertical: "MIN" } })).layout, undefined);
+    const row = () => node("FRAME", "0:5", "Row", frameProps({ layoutMode: "HORIZONTAL" }));
+    assert.equal((await styles({ constraints }, row())).layout?.constraints, undefined, "auto layout ignores them");
+    assert.deepEqual((await styles({ constraints, layoutPositioning: "ABSOLUTE" }, row())).layout.constraints, constraints);
+  });
+
+  it("reports scrolling, layout grids, mixed fills, image filters and crops", async () => {
+    const layoutGrids = [{ pattern: "GRID", sectionSize: 8 }];
+    const imageTransform = [[1, 0, 0], [0, 1, 0]];
+    const out = await styles({ overflowDirection: "VERTICAL", layoutGrids, fills: [{ type: "IMAGE", imageHash: "h", scaleMode: "CROP", imageTransform, filters: { exposure: 0.5, contrast: 0 } }] });
+    assert.deepEqual([out.overflowDirection, out.layoutGrids, out.fills[0].filters, out.fills[0].imageTransform], ["VERTICAL", layoutGrids, { exposure: 0.5 }, imageTransform]);
+    assert.equal((await styles({ fills: MIXED })).fills, "mixed");
+    assert.equal((await styles({ overflowDirection: "NONE", layoutGrids: [] })).overflowDirection, undefined);
+  });
+
+  it("names the variables of gradient stops", async () => {
+    const gradient = { type: "GRADIENT_LINEAR", gradientStops: [{ position: 0, color: { ...rgb("#ffffff"), a: 1 }, boundVariables: { color: alias("VariableID:border-primary") } }, { position: 1, color: { ...rgb("#000000"), a: 1 } }] };
+    const out: any = await serializeTree(node("FRAME", "1:1", "F", frameProps({ fills: [solid("#123456"), gradient] })), 0, createContext("compact"));
+    assert.deepEqual(out.vars.fills, [null, ["Border/border-primary", null]]);
+  });
+
+  it("reports lists, links and missing fonts", async () => {
+    const plain = node("TEXT", "1:1", "T", textProps({ characters: "a", hasMissingFont: true, hyperlink: { type: "URL", value: "https://example.com" }, getRangeListOptions: () => ({ type: "UNORDERED" }) }));
+    const { text }: any = await serializeTree(plain, 0, createContext("compact"));
+    assert.deepEqual([text.missingFont, text.hyperlink.value, text.list], [true, "https://example.com", "UNORDERED"]);
+    const segments = [
+      { start: 0, end: 1, characters: "a", hyperlink: null, listOptions: { type: "ORDERED" } },
+      { start: 1, end: 2, characters: "b", hyperlink: { type: "NODE", value: "1:9" }, listOptions: { type: "NONE" } }
+    ];
+    let asked: string[] = [];
+    const mixed = node("TEXT", "1:2", "T", textProps({ characters: "ab", hyperlink: MIXED, getRangeListOptions: () => MIXED, getStyledTextSegments: (fields: string[]) => { asked = fields; return segments; } }));
+    const parts: any = (await serializeTree(mixed, 0, createContext("compact")) as any).text;
+    assert.deepEqual(asked, ["hyperlink", "listOptions"]);
+    assert.deepEqual([parts.list, parts.hyperlink], ["mixed", "mixed"]);
+    assert.deepEqual(parts.segments.map((part: any) => [part.list, part.hyperlink?.value]), [["ORDERED", undefined], [undefined, "1:9"]]);
+  });
+
+  it("says when an instance's component cannot be read", async () => {
+    const lost = node("INSTANCE", "1:1", "I", frameProps({ getMainComponentAsync: async () => { throw new Error("gone"); } }));
+    assert.deepEqual((await serializeTree(lost, 0, createContext("compact")) as any).component, { unresolved: true });
+  });
+
+  it("marks a root whose parent is hidden", async () => {
+    const child = node("FRAME", "1:2", "C", frameProps());
+    link(node("FRAME", "1:1", "P", frameProps({ visible: false })), [child]);
+    const out: any = await serializeTree(child, 0, createContext("minimal"));
+    assert.deepEqual([out.visible, out.hidden, /left out of every node/.test(out.omitted)], [true, true, true]);
+  });
+});
